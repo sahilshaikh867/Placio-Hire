@@ -1,8 +1,8 @@
-FROM node:20-alpine
+FROM node:22-slim
 WORKDIR /app
 COPY package*.json ./
 COPY client/package*.json ./client/
-RUN npm install --omit=dev && npm --prefix client install
+RUN npm install --omit=dev --ignore-scripts && npm --prefix client install
 COPY . .
 ARG VITE_SUPABASE_URL
 ARG VITE_SUPABASE_ANON_KEY
