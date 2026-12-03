@@ -30,7 +30,7 @@ export default function CoreTeam() {
         </div>
         <h2>Meet Our Core Team</h2>
         <p>
-          The architects and industry mentors behind <strong>PlacioBridge Technologies LLP</strong> and Hire-Placio.
+          The architects and industry mentors behind <strong>PlacioBridge Technologies LLP</strong> and Nexo-Hire.
         </p>
       </div>
 

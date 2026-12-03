@@ -2,26 +2,44 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 /**
- * External Job Feed Aggregator Service for Placio-Hire
- * Integrates 4 external providers safely with caching, timeouts, and XSS/SSRF sanitization:
- *  1. JobsForce India (Public REST API, no key required)
- *  2. Greenhouse Job Board API (Public board feeds, configurable tokens)
- *  3. Lever Postings API (Public employer feeds, configurable site slugs)
- *  4. Jooble REST API (Keyword & location search, requires JOOBLE_API_KEY)
+ * External Job Feed Aggregator Service for Nexo-Hire
+ * Prioritize official company career pages & ATS feeds (Greenhouse, Lever),
+ * blocking 3rd-party job board/aggregator redirects when DIRECT_CAREER_ONLY=true.
  */
 
 const CACHE_TTL_SEARCH_MS = 5 * 60 * 1000;   // 5 minutes for query-based feeds
 const CACHE_TTL_BOARD_MS = 15 * 60 * 1000;   // 15 minutes for ATS employer boards
 const CACHE_TTL_JOOBLE_MS = 30 * 60 * 1000;  // 30 minutes to preserve Jooble 100 req/day free tier
-const REQUEST_TIMEOUT_MS = 6000;
+const REQUEST_TIMEOUT_MS = 8000;
 
 const SAFE_SLUG_RE = /^[a-zA-Z0-9_-]{1,120}$/;
 const INDIA_LOCATION_RE = /\b(india|bengaluru|bangalore|pune|hyderabad|mumbai|bombay|delhi|ncr|new delhi|gurgaon|gurugram|noida|chennai|kolkata|ahmedabad|kochi|jaipur|chandigarh|indore|bhubaneswar|nagpur|surat|vadodara|thiruvananthapuram|trivandrum|coimbatore|lucknow|visakhapatnam|vizag|mysuru|mysore|karnataka|maharashtra|telangana|tamil nadu|uttar pradesh|haryana|kerala|gujarat|west bengal|rajasthan|odisha)\b/i;
 
+// Known 3rd-party job board / aggregator domains excluded when direct company career URLs are required
+const THIRD_PARTY_AGGREGATOR_HOSTS = [
+  'jobsforceindia.com',
+  'jooble.org',
+  'indeed.com',
+  'indeed.co.in',
+  'naukri.com',
+  'glassdoor.com',
+  'glassdoor.co.in',
+  'linkedin.com',
+  'shine.com',
+  'foundit.in',
+  'monsterindia.com',
+  'apna.co',
+  'workindia.in',
+  'internshala.com',
+  'hirist.tech',
+  'cutshort.io',
+  'wellfound.com',
+  'ziprecruiter.com'
+];
+
 const responseCache = new Map();
 const jobByIdCache = new Map();
 
-// Track Jooble daily requests to avoid unexpectedly blowing past the 100/day free cap
 const joobleQuota = {
   date: new Date().toISOString().slice(0, 10),
   count: 0,
@@ -29,7 +47,9 @@ const joobleQuota = {
 };
 
 function getConfig() {
-  const greenhouseBoards = (process.env.GREENHOUSE_BOARDS || 'groww,stripe,rubrik,coinbase,datadog')
+  const greenhouseBoards = (
+    process.env.GREENHOUSE_BOARDS || 'groww,stripe,rubrik,coinbase,datadog,airbnb,gitlab,elastic,mongodb,okta'
+  )
     .split(',')
     .map((s) => s.trim())
     .filter((s) => SAFE_SLUG_RE.test(s));
@@ -42,9 +62,10 @@ function getConfig() {
   const joobleApiKey = (process.env.JOOBLE_API_KEY || '').trim();
   const joobleBaseUrl = (process.env.JOOBLE_API_URL || 'https://jooble.org/api').replace(/\/+$/, '');
   const indiaOnly = process.env.FEED_INDIA_ONLY !== 'false';
+  const directCareerOnly = process.env.DIRECT_CAREER_ONLY !== 'false';
   const enabled = process.env.EXTERNAL_FEEDS_ENABLED !== 'false';
 
-  return { greenhouseBoards, leverSites, joobleApiKey, joobleBaseUrl, indiaOnly, enabled };
+  return { greenhouseBoards, leverSites, joobleApiKey, joobleBaseUrl, indiaOnly, directCareerOnly, enabled };
 }
 
 function getCache(key) {
@@ -90,6 +111,23 @@ export function sanitizeExternalUrl(rawUrl) {
   return null;
 }
 
+/**
+ * Ensures an application link goes directly to the employer's official career portal
+ * or official ATS posting, rather than a 3rd-party job board or aggregator.
+ */
+export function isDirectCompanyCareerUrl(rawUrl) {
+  const safe = sanitizeExternalUrl(rawUrl);
+  if (!safe) return false;
+  try {
+    const hostname = new URL(safe).hostname.toLowerCase();
+    return !THIRD_PARTY_AGGREGATOR_HOSTS.some(
+      (blocked) => hostname === blocked || hostname.endsWith(`.${blocked}`)
+    );
+  } catch {
+    return false;
+  }
+}
+
 function decodeHtmlEntities(str) {
   if (!str) return '';
   return str
@@ -115,7 +153,6 @@ function decodeHtmlEntities(str) {
  */
 export function stripHtmlToText(input) {
   if (!input || typeof input !== 'string') return '';
-  // First pass decodes double-escaped HTML like Greenhouse &lt;div&gt;
   let text = decodeHtmlEntities(input);
   text = text
     .replace(/<\s*br\s*\/?>/gi, '\n')
@@ -149,7 +186,7 @@ function normalizeWorkMode(rawMode, locationText = '', title = '') {
 function isFresherFriendlyText({ title = '', experience = '', jd = '', type = '' }) {
   if (type === 'Internship') return true;
   const combined = `${title} ${experience} ${jd}`.toLowerCase();
-  return /\b(fresher|entry[- ]level|new grad|graduate|trainee|intern|0[-– ]?1\s*y|0[-– ]?2\s*y|up to 1|up to 2|junior|jr\.)\b/i.test(combined);
+  return /\b(fresher|entry[- ]level|new grad|graduate|trainee|intern|0[-– ]?1\s*y|0[-– ]?2\s*y|up to 1|up to 2|junior|jr\.|associate)\b/i.test(combined);
 }
 
 function extractSkillTagsFromText(text = '') {
@@ -157,7 +194,7 @@ function extractSkillTagsFromText(text = '') {
     'React', 'Next.js', 'TypeScript', 'JavaScript', 'Node.js', 'Python', 'Java',
     'Go', 'Golang', 'C++', 'SQL', 'PostgreSQL', 'MongoDB', 'AWS', 'GCP', 'Azure',
     'Docker', 'Kubernetes', 'Machine Learning', 'AI', 'DevOps', 'Spring Boot',
-    'Django', 'FastAPI', 'Tailwind', 'GraphQL', 'REST API', 'Git'
+    'Django', 'FastAPI', 'Tailwind', 'GraphQL', 'REST API', 'Git', 'Cloud', 'Security'
   ];
   const lower = text.toLowerCase();
   const matched = [];
@@ -181,6 +218,11 @@ function formatCompanyDisplay(slug) {
     rubrik: 'Rubrik',
     coinbase: 'Coinbase',
     datadog: 'Datadog',
+    airbnb: 'Airbnb',
+    gitlab: 'GitLab',
+    elastic: 'Elastic',
+    mongodb: 'MongoDB',
+    okta: 'Okta',
     meesho: 'Meesho',
     cred: 'CRED',
     paytm: 'Paytm',
@@ -195,7 +237,7 @@ function formatCompanyDisplay(slug) {
 }
 
 // -----------------------------------------------------------------------------
-// 1. JOBSFORCE INDIA ADAPTER (https://jobsforceindia.com/api/public/v1/jobs)
+// 1. JOBSFORCE INDIA ADAPTER (Included only if DIRECT_CAREER_ONLY=false or direct employer URL)
 // -----------------------------------------------------------------------------
 function normalizeJobsForceSummary(item, detail = null) {
   const locParts = [
@@ -211,9 +253,6 @@ function normalizeJobsForceSummary(item, detail = null) {
 
   const normalizedType = normalizeJobType(item.job_type, item.title);
   const normalizedMode = normalizeWorkMode(item.work_mode, locationStr, item.title);
-
-  // Per JobsForce India API policy: agency listings recruit for confidential clients;
-  // use hiring.display instead of inventing a client company name.
   const companyDisplay = item.hiring?.type === 'employer'
     ? (item.hiring.name || item.hiring.display || 'Employer')
     : (item.hiring?.display || 'JobsForce India (confidential client)');
@@ -284,35 +323,20 @@ function normalizeJobsForceSummary(item, detail = null) {
 async function fetchJobsForceIndia({ search = '', type = '', workplace = '', location = '', fresher = false } = {}) {
   const params = new URLSearchParams();
   params.set('per_page', '15');
-
   if (search) params.set('q', search.slice(0, 200));
-  // Default to IT category when browsing unfiltered feed so tech students get high-signal roles
   if (!search) params.set('category', 'IT');
   if (fresher) params.set('fresher', 'true');
 
   if (type) {
-    const tMap = {
-      'Full-time': 'full-time',
-      'Internship': 'internship',
-      'Part-time': 'part-time',
-      'Contract': 'contract'
-    };
+    const tMap = { 'Full-time': 'full-time', 'Internship': 'internship', 'Part-time': 'part-time', 'Contract': 'contract' };
     if (tMap[type]) params.set('job_type', tMap[type]);
   }
-
   if (workplace) {
-    const wMap = {
-      'Remote': 'remote',
-      'Hybrid': 'hybrid',
-      'On-site': 'onsite'
-    };
+    const wMap = { 'Remote': 'remote', 'Hybrid': 'hybrid', 'On-site': 'onsite' };
     if (wMap[workplace]) params.set('work_mode', wMap[workplace]);
   }
-
   if (location && !/^(remote|india)$/i.test(location.trim())) {
     params.set('city', location.trim().slice(0, 80));
-  } else if (location && /^remote$/i.test(location.trim()) && !workplace) {
-    params.set('work_mode', 'remote');
   }
 
   const cacheKey = `jobsforce:${params.toString()}`;
@@ -323,10 +347,7 @@ async function fetchJobsForceIndia({ search = '', type = '', workplace = '', loc
     headers: { 'Accept': 'application/json' },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
-
-  if (!res.ok) {
-    throw new Error(`JobsForce India HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(`JobsForce India HTTP ${res.status}`);
 
   const payload = await res.json();
   const items = Array.isArray(payload.results) ? payload.results : [];
@@ -345,7 +366,6 @@ async function fetchJobsForceDetail(slug) {
     headers: { 'Accept': 'application/json' },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
-
   if (!res.ok) return null;
   const detail = await res.json();
   const normalized = normalizeJobsForceSummary(detail, detail);
@@ -354,13 +374,13 @@ async function fetchJobsForceDetail(slug) {
 }
 
 // -----------------------------------------------------------------------------
-// 2. GREENHOUSE JOB BOARD API ADAPTER
+// 2. GREENHOUSE OFFICIAL CAREER BOARD ADAPTER (Direct Company Career Portals)
 // -----------------------------------------------------------------------------
-function normalizeGreenhouseJob(boardToken, job) {
-  const locName = job.location?.name || (job.offices?.[0]?.location || job.offices?.[0]?.name) || 'See details';
+function normalizeGreenhouseJob(boardToken, job, fullDetail = false) {
+  const locName = job.location?.name || (job.offices?.[0]?.location || job.offices?.[0]?.name) || 'See official page';
   const rawCompany = job.company_name || formatCompanyDisplay(boardToken);
   const company = rawCompany.replace(/\s+job\s+board$/i, '').trim() || formatCompanyDisplay(boardToken);
-  const jdText = stripHtmlToText(job.content || '');
+  const jdText = job.content ? stripHtmlToText(job.content) : '';
   const normalizedType = normalizeJobType('', job.title);
   const normalizedMode = normalizeWorkMode('', locName, job.title);
   const deptText = Array.isArray(job.departments) ? job.departments.map((d) => d.name).filter(Boolean).join(', ') : '';
@@ -374,14 +394,14 @@ function normalizeGreenhouseJob(boardToken, job) {
     location: locName,
     type: normalizedType,
     workplace: normalizedMode,
-    salary: 'Competitive (Employer Portal)',
+    salary: 'Competitive (Official Career Page)',
     salary_min: null,
     salary_max: null,
     salary_period: 'Annual',
     stipend: null,
-    experience: isFresherFriendlyText({ title: job.title, jd: jdText, type: normalizedType }) ? 'Entry / Early Career' : 'See job description',
+    experience: isFresherFriendlyText({ title: job.title, jd: jdText, type: normalizedType }) ? 'Entry / Early Career' : 'See official career page',
     skills,
-    jd: jdText || `Explore this opportunity with ${company} via Greenhouse.`,
+    jd: jdText || `Explore this official ${company} opening directly on the company career portal.`,
     responsibilities: '',
     requirements: '',
     openings: 1,
@@ -399,21 +419,23 @@ function normalizeGreenhouseJob(boardToken, job) {
     is_expired: false,
     published: 1,
     source: 'greenhouse',
-    source_label: `Greenhouse · ${company}`,
+    source_label: `Official Career · ${company}`,
     is_external: true,
     fresher_friendly: isFresherFriendlyText({ title: job.title, jd: jdText, type: normalizedType })
   };
 
-  return cacheJobItem(item);
+  if (fullDetail) cacheJobItem(item);
+  return item;
 }
 
 async function fetchGreenhouseBoard(boardToken) {
   if (!SAFE_SLUG_RE.test(boardToken)) return [];
-  const cacheKey = `greenhouse:${boardToken}`;
+  const cacheKey = `greenhouse:list:${boardToken}`;
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  const res = await fetch(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(boardToken)}/jobs?content=true`, {
+  // Fetch lightweight list without full HTML bodies so large boards (Stripe/Okta) load cleanly in <500ms
+  const res = await fetch(`https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(boardToken)}/jobs`, {
     headers: { 'Accept': 'application/json' },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
@@ -424,7 +446,7 @@ async function fetchGreenhouseBoard(boardToken) {
 
   const data = await res.json();
   const jobs = Array.isArray(data.jobs) ? data.jobs : [];
-  const normalized = jobs.map((j) => normalizeGreenhouseJob(boardToken, j));
+  const normalized = jobs.map((j) => normalizeGreenhouseJob(boardToken, j, false));
   setCache(cacheKey, normalized, CACHE_TTL_BOARD_MS);
   return normalized;
 }
@@ -432,11 +454,9 @@ async function fetchGreenhouseBoard(boardToken) {
 async function fetchGreenhouseDetail(boardToken, jobId) {
   if (!SAFE_SLUG_RE.test(boardToken) || !/^\d+$/.test(String(jobId))) return null;
 
-  const cachedBoards = getCache(`greenhouse:${boardToken}`);
-  if (cachedBoards) {
-    const found = cachedBoards.find((j) => j.id === `ext-greenhouse-${boardToken}__${jobId}`);
-    if (found) return found;
-  }
+  const cacheKey = `greenhouse:detail:${boardToken}__${jobId}`;
+  const cached = getCache(cacheKey);
+  if (cached) return cached;
 
   const res = await fetch(
     `https://boards-api.greenhouse.io/v1/boards/${encodeURIComponent(boardToken)}/jobs/${encodeURIComponent(jobId)}`,
@@ -447,11 +467,13 @@ async function fetchGreenhouseDetail(boardToken, jobId) {
   );
   if (!res.ok) return null;
   const raw = await res.json();
-  return normalizeGreenhouseJob(boardToken, raw);
+  const detailed = normalizeGreenhouseJob(boardToken, raw, true);
+  setCache(cacheKey, detailed, CACHE_TTL_BOARD_MS);
+  return detailed;
 }
 
 // -----------------------------------------------------------------------------
-// 3. LEVER POSTINGS API ADAPTER
+// 3. LEVER OFFICIAL CAREER POSTINGS ADAPTER (Direct Company Career Portals)
 // -----------------------------------------------------------------------------
 function normalizeLeverPosting(siteSlug, post) {
   const company = formatCompanyDisplay(siteSlug);
@@ -462,7 +484,7 @@ function normalizeLeverPosting(siteSlug, post) {
   const normalizedType = normalizeJobType(post.categories?.commitment, post.text);
   const normalizedMode = normalizeWorkMode(post.workplaceType, locName, post.text);
 
-  let salaryLabel = 'Competitive (Employer Portal)';
+  let salaryLabel = 'Competitive (Official Career Page)';
   if (post.salaryRange && (post.salaryRange.min || post.salaryRange.max)) {
     const cur = post.salaryRange.currency || '';
     const min = post.salaryRange.min ? post.salaryRange.min.toLocaleString() : '';
@@ -505,7 +527,7 @@ function normalizeLeverPosting(siteSlug, post) {
     salary_max: post.salaryRange?.max ?? null,
     salary_period: post.salaryRange?.interval || 'Annual',
     stipend: null,
-    experience: isFresherFriendlyText({ title: post.text, jd: reqParts.join(' '), type: normalizedType }) ? 'Entry / Early Career' : 'See requirements',
+    experience: isFresherFriendlyText({ title: post.text, jd: reqParts.join(' '), type: normalizedType }) ? 'Entry / Early Career' : 'See official career page',
     skills,
     jd: jdText,
     responsibilities: respParts.join('\n\n'),
@@ -525,7 +547,7 @@ function normalizeLeverPosting(siteSlug, post) {
     is_expired: false,
     published: 1,
     source: 'lever',
-    source_label: `Lever · ${company}`,
+    source_label: `Official Career · ${company}`,
     is_external: true,
     fresher_friendly: isFresherFriendlyText({ title: post.text, jd: `${jdText} ${reqParts.join(' ')}`, type: normalizedType })
   };
@@ -576,7 +598,7 @@ async function fetchLeverDetail(siteSlug, postingId) {
 }
 
 // -----------------------------------------------------------------------------
-// 4. JOOBLE REST API ADAPTER (POST https://jooble.org/api/{key})
+// 4. JOOBLE ADAPTER (Included only if DIRECT_CAREER_ONLY=false and non-aggregator link)
 // -----------------------------------------------------------------------------
 function normalizeJoobleJob(j) {
   const safeId = String(j.id || Buffer.from(`${j.title}-${j.link}`).toString('base64url').slice(0, 24))
@@ -602,7 +624,7 @@ function normalizeJoobleJob(j) {
     stipend: null,
     experience: isFresherFriendlyText({ title: j.title, jd: cleanSnippet, type: normalizedType }) ? 'Fresher / Entry Level' : 'See description',
     skills: extractSkillTagsFromText(`${j.title} ${cleanSnippet}`),
-    jd: cleanSnippet || 'View full job requirements on the partner portal.',
+    jd: cleanSnippet || 'View full job requirements on the official portal.',
     responsibilities: '',
     requirements: '',
     openings: 1,
@@ -613,7 +635,7 @@ function normalizeJoobleJob(j) {
     application_method: 'external',
     external_application_url: sanitizeExternalUrl(j.link),
     internal_application_enabled: false,
-    qualification: j.source ? `Aggregated via ${j.source}` : '',
+    qualification: j.source ? `Sourced via ${j.source}` : '',
     eligible_branches: '',
     min_cgpa: null,
     status: 'published',
@@ -645,30 +667,17 @@ async function fetchJoobleJobs({ search = '', location = '', fresher = false } =
   const cached = getCache(cacheKey);
   if (cached) return cached;
 
-  if (joobleQuota.count >= joobleQuota.dailyLimit) {
-    console.warn('[EXTERNAL FEED] Jooble daily free-tier safety limit reached; serving cache only.');
-    return [];
-  }
+  if (joobleQuota.count >= joobleQuota.dailyLimit) return [];
 
   joobleQuota.count += 1;
   const res = await fetch(`${joobleBaseUrl}/${encodeURIComponent(joobleApiKey)}`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Accept': 'application/json'
-    },
-    body: JSON.stringify({
-      keywords,
-      location: loc,
-      page: 1,
-      ResultOnPage: 15
-    }),
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify({ keywords, location: loc, page: 1, ResultOnPage: 15 }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
 
-  if (!res.ok) {
-    throw new Error(`Jooble HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(`Jooble HTTP ${res.status}`);
 
   const data = await res.json();
   const list = Array.isArray(data.jobs) ? data.jobs : [];
@@ -678,12 +687,15 @@ async function fetchJoobleJobs({ search = '', location = '', fresher = false } =
 }
 
 // -----------------------------------------------------------------------------
-// UNIFIED EXTERNAL FEED QUERY & FILTERING
+// UNIFIED DIRECT-CAREER EXTERNAL FEED QUERY & FILTERING
 // -----------------------------------------------------------------------------
-function matchesCommonFilters(job, { search = '', type = '', workplace = '', location = '', fresher = false, indiaOnly = true } = {}) {
+function matchesCommonFilters(job, { search = '', type = '', workplace = '', location = '', fresher = false, indiaOnly = true, directCareerOnly = true } = {}) {
+  if (directCareerOnly && !isDirectCompanyCareerUrl(job.external_application_url)) {
+    return false;
+  }
+
   if (indiaOnly && (job.source === 'greenhouse' || job.source === 'lever')) {
     const locMatchesIndia = INDIA_LOCATION_RE.test(job.location || '');
-    // If user typed a non-India specific location, honor their query; otherwise keep India-relevant jobs
     const userRequestedForeignLoc = location && !INDIA_LOCATION_RE.test(location) && !/^remote$/i.test(location);
     if (!userRequestedForeignLoc && !locMatchesIndia) {
       return false;
@@ -710,7 +722,6 @@ function matchesCommonFilters(job, { search = '', type = '', workplace = '', loc
 }
 
 function interleaveJobs(jobs, limit = 60) {
-  // Bucket by provider + company (e.g. jobsforce, greenhouse:stripe, lever:meesho, jooble)
   const buckets = new Map();
   for (const job of jobs) {
     const bucketKey = (job.source === 'greenhouse' || job.source === 'lever')
@@ -720,7 +731,6 @@ function interleaveJobs(jobs, limit = 60) {
     buckets.get(bucketKey).push(job);
   }
 
-  // Sort inside each bucket newest-first
   for (const list of buckets.values()) {
     list.sort((a, b) => new Date(b.posting_date || 0) - new Date(a.posting_date || 0));
   }
@@ -735,7 +745,6 @@ function interleaveJobs(jobs, limit = 60) {
       const list = buckets.get(k);
       if (idx < list.length) {
         const full = list[idx];
-        // Return compact list payload; full JD/requirements stay cached for /api/jobs/:id
         ordered.push({
           ...full,
           jd: full.jd && full.jd.length > 360 ? `${full.jd.slice(0, 357)}...` : full.jd,
@@ -756,39 +765,40 @@ function interleaveJobs(jobs, limit = 60) {
 export const externalFeedService = {
   getFeedSourcesStatus() {
     const cfg = getConfig();
-    return {
-      enabled: cfg.enabled,
-      indiaOnly: cfg.indiaOnly,
-      sources: [
-        {
-          id: 'placiobridge',
-          name: 'PlacioBridge Verified',
-          configured: true,
-          requiresKey: false,
-          description: 'Curated local roles & campus recruitment drives'
-        },
+    const sources = [
+      {
+        id: 'nexohire',
+        name: 'Nexo-Hire Verified',
+        configured: true,
+        requiresKey: false,
+        description: 'Curated Nexo-Hire roles & official campus recruitment drives'
+      },
+      {
+        id: 'greenhouse',
+        name: 'Company Career Sites (Greenhouse)',
+        configured: cfg.enabled && cfg.greenhouseBoards.length > 0,
+        requiresKey: false,
+        boards: cfg.greenhouseBoards,
+        description: `Direct official company career portals (${cfg.greenhouseBoards.join(', ')})`
+      },
+      {
+        id: 'lever',
+        name: 'Company Career Sites (Lever)',
+        configured: cfg.enabled && cfg.leverSites.length > 0,
+        requiresKey: false,
+        sites: cfg.leverSites,
+        description: `Direct official company application portals (${cfg.leverSites.join(', ')})`
+      }
+    ];
+
+    if (!cfg.directCareerOnly) {
+      sources.push(
         {
           id: 'jobsforce',
           name: 'JobsForce India',
           configured: cfg.enabled,
           requiresKey: false,
-          description: 'India-focused fresher, internship & IT job listings'
-        },
-        {
-          id: 'greenhouse',
-          name: 'Greenhouse',
-          configured: cfg.enabled && cfg.greenhouseBoards.length > 0,
-          requiresKey: false,
-          boards: cfg.greenhouseBoards,
-          description: `Public employer job boards (${cfg.greenhouseBoards.join(', ')})`
-        },
-        {
-          id: 'lever',
-          name: 'Lever',
-          configured: cfg.enabled && cfg.leverSites.length > 0,
-          requiresKey: false,
-          sites: cfg.leverSites,
-          description: `Public company career feeds (${cfg.leverSites.join(', ')})`
+          description: 'India-focused job listings'
         },
         {
           id: 'jooble',
@@ -799,9 +809,16 @@ export const externalFeedService = {
           dailyLimit: joobleQuota.dailyLimit,
           description: cfg.joobleApiKey
             ? 'Live Jooble keyword & India location search active'
-            : 'Add JOOBLE_API_KEY in .env to enable (free 100 req/day tier)'
+            : 'Add JOOBLE_API_KEY in .env to enable'
         }
-      ]
+      );
+    }
+
+    return {
+      enabled: cfg.enabled,
+      indiaOnly: cfg.indiaOnly,
+      directCareerOnly: cfg.directCareerOnly,
+      sources
     };
   },
 
@@ -809,13 +826,13 @@ export const externalFeedService = {
     const cfg = getConfig();
     if (!cfg.enabled) return [];
 
-    // If explicitly filtered to local-only, skip network calls
-    if (source === 'placiobridge') return [];
+    if (source === 'nexohire' || source === 'placiobridge') return [];
 
-    const wantJobsForce = !source || source === 'jobsforce';
+    // When DIRECT_CAREER_ONLY=true, only query direct official employer feeds (Greenhouse & Lever)
+    const wantJobsForce = !cfg.directCareerOnly && (!source || source === 'jobsforce');
+    const wantJooble = !cfg.directCareerOnly && (!source || source === 'jooble');
     const wantGreenhouse = !source || source === 'greenhouse';
     const wantLever = !source || source === 'lever';
-    const wantJooble = !source || source === 'jooble';
 
     const tasks = [];
 
@@ -871,7 +888,15 @@ export const externalFeedService = {
       if (outcome.status !== 'fulfilled' || !Array.isArray(outcome.value)) continue;
       for (const job of outcome.value) {
         if (!job || !job.id || seenIds.has(job.id)) continue;
-        if (matchesCommonFilters(job, { search, type, workplace, location, fresher, indiaOnly: cfg.indiaOnly })) {
+        if (matchesCommonFilters(job, {
+          search,
+          type,
+          workplace,
+          location,
+          fresher,
+          indiaOnly: cfg.indiaOnly,
+          directCareerOnly: cfg.directCareerOnly
+        })) {
           seenIds.add(job.id);
           merged.push(job);
         }
@@ -885,7 +910,6 @@ export const externalFeedService = {
   async getExternalJobById(id) {
     if (!id || typeof id !== 'string' || !id.startsWith('ext-')) return null;
 
-    // 1. JobsForce India: ext-jobsforce-<slug>
     if (id.startsWith('ext-jobsforce-')) {
       const slug = id.slice('ext-jobsforce-'.length);
       if (!SAFE_SLUG_RE.test(slug)) return null;
@@ -893,7 +917,6 @@ export const externalFeedService = {
       if (detail) return detail;
     }
 
-    // 2. Greenhouse: ext-greenhouse-<board>__<jobId>
     if (id.startsWith('ext-greenhouse-')) {
       const rest = id.slice('ext-greenhouse-'.length);
       const [boardToken, jobId] = rest.split('__');
@@ -903,7 +926,6 @@ export const externalFeedService = {
       }
     }
 
-    // 3. Lever: ext-lever-<site>__<postingId>
     if (id.startsWith('ext-lever-')) {
       const rest = id.slice('ext-lever-'.length);
       const [siteSlug, postingId] = rest.split('__');
@@ -913,7 +935,6 @@ export const externalFeedService = {
       }
     }
 
-    // 4. Fallback to recent in-memory cache (covers Jooble & cached items)
     const cached = jobByIdCache.get(id);
     if (cached && Date.now() <= cached.expiresAt) {
       return cached.data;

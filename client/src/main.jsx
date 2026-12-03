@@ -50,8 +50,8 @@ function Header({ user, onAuth, currentRoute }) {
         <div className="brand" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <img
             src="/assets/hire-placio-logo.svg"
-            alt="Hire-Placio Logo"
-            title="Click to enter Placio-Hire Admin Portal"
+            alt="Nexo-Hire Logo"
+            title="Click to enter Nexo-Hire Admin Portal"
             onClick={(e) => {
               e.preventDefault();
               e.stopPropagation();
@@ -71,7 +71,7 @@ function Header({ user, onAuth, currentRoute }) {
               e.stopPropagation();
               location.hash = '#/admin';
             }}
-            title="Click to enter Placio-Hire Admin Portal"
+            title="Click to enter Nexo-Hire Admin Portal"
             style={{
               display: 'none',
               cursor: 'pointer',
@@ -88,7 +88,7 @@ function Header({ user, onAuth, currentRoute }) {
           </span>
           <a className="brand-text" href="#/" style={{ textDecoration: 'none' }}>
             <span>
-              HIRE-<span>PLACIO</span>
+              NEXO-<span>HIRE</span>
             </span>
             <span className="byline-tag">by PlacioBridge</span>
           </a>
@@ -161,7 +161,7 @@ function Hero() {
           <h1>
             Bridge Your Career to <em>Top Tech Roles</em>
             <br />
-            With Hire-Placio
+            With Nexo-Hire
           </h1>
           <p>
             Powered by <strong>PlacioBridge Technologies LLP</strong>. Discover verified internships, campus
@@ -204,7 +204,7 @@ function Hero() {
             <img
               className="hero-person-img"
               src="/assets/hero-manager.png"
-              alt="Confident HR Manager - Hire-Placio"
+              alt="Confident HR Manager - Nexo-Hire"
               onError={(e) => {
                 e.currentTarget.src =
                   'https://static.vecteezy.com/system/resources/previews/051/444/320/non_2x/confident-hr-manager-holding-clipboard-with-leadership-smile-on-transparent-background-free-png.png';
@@ -312,7 +312,7 @@ function AboutSection() {
           <div style={{ color: 'var(--orange)', marginBottom: 12 }}>
             <Award size={28} />
           </div>
-          <h3 style={{ margin: '0 0 8px' }}>What Hire-Placio Delivers</h3>
+          <h3 style={{ margin: '0 0 8px' }}>What Nexo-Hire Delivers</h3>
           <p style={{ color: 'var(--muted)', fontSize: 14, lineHeight: 1.6 }}>
             Multi-step candidate onboarding, structured skill taxonomies, automated educational eligibility verification, and direct integration with Placio Smart Campus recruitment drives.
           </p>
@@ -328,7 +328,7 @@ function HowItWorks() {
       <div className="pagehead">
         <div>
           <div className="eyebrow">HIRING WORKFLOW</div>
-          <h2>How Hire-Placio Works</h2>
+          <h2>How Nexo-Hire Works</h2>
           <p>A transparent and streamlined process built specifically for students and emerging talent.</p>
         </div>
         <a className="btn" href="#/jobs">
@@ -393,9 +393,9 @@ function About() {
           • <strong>Placio Smart Campus (Flagship EdTech SaaS):</strong> Unified campus placement management, webcam-proctored coding assessments, AI mock interviews, and LMS compliance.
         </p>
 
-        <h3>Why Hire-Placio?</h3>
+        <h3>Why Nexo-Hire?</h3>
         <p>
-          Having trained and helped place <strong>over 2,000+ students</strong> across India, Hire-Placio is our dedicated initiative
+          Having trained and helped place <strong>over 2,000+ students</strong> across India, Nexo-Hire is our dedicated initiative
           to directly connect engineering students and freshers with verified, high-quality technical careers without deceptive job postings.
         </p>
       </article>
@@ -497,7 +497,7 @@ function Jobs({ user }) {
         <div>
           <div className="eyebrow">UNIFIED CAREER FEED</div>
           <h2>Open Tech Jobs &amp; Internships</h2>
-          <p>Curated PlacioBridge roles merged live with JobsForce India, Greenhouse, Lever &amp; Jooble partner feeds.</p>
+          <p>Curated Nexo-Hire roles paired live with direct company career portals (never 3rd-party sites).</p>
         </div>
         {user ? (
           <a className="btn" href="#/dashboard">
@@ -574,26 +574,22 @@ function Jobs({ user }) {
       )}
 
       {loading ? (
-        <p style={{ color: 'var(--muted)' }}>Loading opportunities across partner feeds...</p>
+        <p style={{ color: 'var(--muted)' }}>Loading opportunities across official company career pages...</p>
       ) : jobs.length === 0 ? (
         <div style={{ padding: '50px 0', textAlign: 'center', color: 'var(--muted)' }}>
-          <p>
-            {source === 'jooble' && feedSources.find((s) => s.id === 'jooble' && !s.configured)
-              ? 'Jooble India feed requires JOOBLE_API_KEY in your server .env configuration.'
-              : 'No jobs found matching your search criteria.'}
-          </p>
+          <p>No jobs found matching your search criteria.</p>
           <button className="btn small" onClick={clearAllFilters}>Clear Filters</button>
         </div>
       ) : (
         <div className="grid">
           {jobs.map((j) => (
             <a className="jobcard" href={'#/jobs/' + j.id} key={j.id}>
-              <div className="logo">{j.company ? j.company.slice(0, 1).toUpperCase() : 'P'}</div>
+              <div className="logo">{j.company ? j.company.slice(0, 1).toUpperCase() : 'N'}</div>
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
                   <span className="muted" style={{ fontWeight: 600 }}>{j.company}</span>
                   <span className={getSourceBadgeClass(j.source)}>
-                    {j.source_label || 'PlacioBridge Verified'}
+                    {j.source_label || 'Nexo-Hire Verified'}
                   </span>
                   {j.fresher_friendly && (
                     <span style={{ fontSize: 10, background: '#f0fdf4', color: '#15803d', border: '1px solid #bbf7d0', padding: '2px 7px', borderRadius: 99, fontWeight: 700 }}>
@@ -607,9 +603,9 @@ function Jobs({ user }) {
                       <Clock size={11} /> Deadline: {new Date(j.application_deadline).toLocaleDateString()}
                     </span>
                   ) : null}
-                  {j.external_application_url && (
+                  {(j.has_external_apply || j.external_application_url) && (
                     <span style={{ fontSize: 11, background: '#f8fafc', color: '#475569', border: '1px solid #e2e8f0', padding: '2px 6px', borderRadius: 4, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                      Official Portal <ExternalLink size={10} />
+                      Direct Career Page <ExternalLink size={10} />
                     </span>
                   )}
                 </div>
@@ -654,7 +650,12 @@ function Job({ user }) {
         .catch(() => setJ(null))
         .finally(() => setLoading(false));
     }
-  }, [id]);
+  }, [id, user?.id]);
+
+  const redirectToAccountCreation = (mode = 'register') => {
+    sessionStorage.setItem('nexo_post_auth_redirect', `#/jobs/${id}`);
+    location.hash = mode === 'login' ? '#/login' : '#/register';
+  };
 
   if (loading) return <main className="page">Loading job details...</main>;
   if (!j) {
@@ -675,7 +676,7 @@ function Job({ user }) {
     <main className="page">
       <div className="detail">
         <div className="detailtop">
-          <div className="logo big">{j.company ? j.company[0].toUpperCase() : 'P'}</div>
+          <div className="logo big">{j.company ? j.company[0].toUpperCase() : 'N'}</div>
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
               <span className="muted">{j.company}</span>
@@ -701,6 +702,26 @@ function Job({ user }) {
               <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', padding: '10px 18px', fontWeight: 700, borderRadius: 10 }}>
                 Applications Closed
               </span>
+            ) : !user ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => redirectToAccountCreation('register')}
+                >
+                  Create Account to Apply <ChevronRight size={15} />
+                </button>
+                <a
+                  href="#/login"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    redirectToAccountCreation('login');
+                  }}
+                  style={{ fontSize: 12.5, color: 'var(--orange)', fontWeight: 600 }}
+                >
+                  Already have an account? Sign in
+                </a>
+              </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'flex-end' }}>
                 {j.external_application_url && (
@@ -723,20 +744,14 @@ function Job({ user }) {
                 )}
 
                 {j.internal_application_enabled !== false && (
-                  user ? (
-                    user.role === 'admin' ? (
-                      <small style={{ color: 'var(--muted)' }}>Admins manage jobs via Dashboard</small>
-                    ) : applied ? (
-                      <span className="badge hired">Application Submitted</span>
-                    ) : (
-                      <button className="btn secondary" onClick={() => setApplyModalOpen(true)}>
-                        Apply with Match Analysis
-                      </button>
-                    )
+                  user.role === 'admin' ? (
+                    <small style={{ color: 'var(--muted)' }}>Admins manage jobs via Dashboard</small>
+                  ) : applied ? (
+                    <span className="badge hired">Application Submitted</span>
                   ) : (
-                    <a className="btn secondary" href="#/login">
-                      Sign in to apply
-                    </a>
+                    <button className="btn secondary" onClick={() => setApplyModalOpen(true)}>
+                      Apply with Match Analysis
+                    </button>
                   )
                 )}
               </div>
@@ -744,14 +759,28 @@ function Job({ user }) {
           </div>
         </div>
 
-        {j.is_external && (
+        {!user && !j.is_expired ? (
+          <div style={{ margin: '18px 35px 0', padding: '12px 16px', background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 10, color: '#9a3412', fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <ShieldCheck size={16} />
+              Create a free <strong>Nexo-Hire</strong> account first to apply directly on <strong>{j.company}</strong>&apos;s official career portal.
+            </span>
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => redirectToAccountCreation('register')}
+            >
+              Create Account
+            </button>
+          </div>
+        ) : j.is_external ? (
           <div style={{ margin: '18px 35px 0', padding: '12px 16px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: 10, color: '#0369a1', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
             <Globe size={16} />
             <span>
-              This role is streamed live from <strong>{j.source_label}</strong>. Submitting your application opens the employer&apos;s official application portal.
+              Direct Official Link Verified (<strong>{j.source_label}</strong>). Clicking &quot;Apply on Official Website&quot; opens <strong>{j.company}</strong>&apos;s official career portal directly — never a 3rd-party site.
             </span>
           </div>
-        )}
+        ) : null}
 
         {/* Highlight Metadata Banner */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14, margin: '20px 0', padding: '16px 20px', background: '#f8fafc', borderRadius: 12, border: '1px solid var(--line)' }}>
@@ -839,6 +868,7 @@ function Auth({ register, onAuth }) {
   const [f, setF] = useState({ name: '', email: '', password: '' });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const pendingJobRedirect = sessionStorage.getItem('nexo_post_auth_redirect');
 
   const handleSubmit = async () => {
     setError('');
@@ -851,7 +881,15 @@ function Auth({ register, onAuth }) {
         d = await authService.login(f.email, f.password);
       }
       onAuth(d.user);
-      location.hash = d.user.role === 'admin' ? '#/admin' : '#/dashboard';
+      const savedRedirect = sessionStorage.getItem('nexo_post_auth_redirect');
+      sessionStorage.removeItem('nexo_post_auth_redirect');
+      if (d.user.role === 'admin') {
+        location.hash = '#/admin';
+      } else if (savedRedirect && savedRedirect.startsWith('#/')) {
+        location.hash = savedRedirect;
+      } else {
+        location.hash = '#/dashboard';
+      }
     } catch (e) {
       setError(e.message || 'Authentication failed');
     } finally {
@@ -862,13 +900,21 @@ function Auth({ register, onAuth }) {
   return (
     <main className="auth">
       <div className="authbox">
-        <div className="eyebrow">HIRE-PLACIO</div>
-        <h2>{register ? 'Create Student Profile' : 'Welcome to Hire-Placio'}</h2>
+        <div className="eyebrow">NEXO-HIRE</div>
+        <h2>{register ? 'Create Student Profile' : 'Welcome to Nexo-Hire'}</h2>
         <p>
           {register
-            ? 'Sign up to receive personalized recommendations and apply for PlacioBridge verified roles.'
-            : 'Sign in to access personalized recommendations and track your recruitment pipeline.'}
+            ? 'Sign up to receive personalized recommendations and apply directly on official company career pages.'
+            : 'Sign in to access personalized recommendations and apply to open roles.'}
         </p>
+
+        {pendingJobRedirect && (
+          <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 10, padding: '10px 12px', marginBottom: 14, fontSize: 12.5, color: '#9a3412' }}>
+            {register
+              ? 'Create your account first — we will return you straight to the job listing to apply.'
+              : 'Sign in to return straight to the job listing and unlock the official career page link.'}
+          </div>
+        )}
 
         {error && (
           <div className="contact-alert error" style={{ marginBottom: 14 }}>
@@ -890,7 +936,7 @@ function Auth({ register, onAuth }) {
           onChange={(e) => setF({ ...f, email: e.target.value })}
         />
         <input
-          placeholder="Password *"
+          placeholder={register ? 'Password (min 6 characters) *' : 'Password *'}
           type="password"
           value={f.password}
           onChange={(e) => setF({ ...f, password: e.target.value })}
@@ -911,7 +957,7 @@ function Auth({ register, onAuth }) {
           {loading ? 'Processing...' : register ? 'Create Candidate Account' : 'Sign In'}
         </button>
         <p className="center">
-          {register ? 'Already have an account? ' : 'New to Hire-Placio? '}
+          {register ? 'Already have an account? ' : 'New to Nexo-Hire? '}
           <a href={register ? '#/login' : '#/register'}>
             {register ? 'Sign in' : 'Create candidate account'}
           </a>
@@ -927,9 +973,9 @@ function Footer() {
       <div className="footer-inner">
         <div className="footer-col">
           <div className="footer-brand">
-            <img src="/assets/hire-placio-logo.svg" alt="Hire-Placio" width="28" height="28" />
+            <img src="/assets/hire-placio-logo.svg" alt="Nexo-Hire" width="28" height="28" />
             <span>
-              HIRE-<span>PLACIO</span>
+              NEXO-<span>HIRE</span>
             </span>
           </div>
           <p>
@@ -990,7 +1036,7 @@ function Footer() {
           © 2026 <strong>PlacioBridge Technologies LLP</strong>. All rights reserved.
         </div>
         <div>
-          Hire-Placio Platform • AICTE Aligned • 2,000+ Students Placed
+          Nexo-Hire Platform • AICTE Aligned • 2,000+ Students Placed
         </div>
       </div>
     </footer>

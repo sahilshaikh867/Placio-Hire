@@ -1,5 +1,5 @@
 /**
- * TechHire / Hire-Placio Rules-Based Job Matching Engine
+ * TechHire / Nexo-Hire Rules-Based Job Matching Engine
  * Fully transparent, non-black-box calculation
  * 
  * Weights (Total: 100%):

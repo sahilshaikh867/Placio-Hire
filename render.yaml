@@ -15,8 +15,10 @@ services:
         value: "true"
       - key: FEED_INDIA_ONLY
         value: "true"
+      - key: DIRECT_CAREER_ONLY
+        value: "true"
       - key: GREENHOUSE_BOARDS
-        value: groww,stripe,rubrik,coinbase,datadog
+        value: groww,stripe,rubrik,coinbase,datadog,airbnb,gitlab,elastic,mongodb,okta
       - key: LEVER_SITES
         value: meesho,cred,paytm
       - key: JOOBLE_API_URL

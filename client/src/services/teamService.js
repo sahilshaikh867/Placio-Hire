@@ -22,7 +22,7 @@ export const teamService = {
         name: 'Executive Leadership',
         designation: 'Chief Executive Officer, PlacioBridge',
         photo: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=400&q=80',
-        bio: 'Leading PlacioBridge Technologies and Hire-Placio student career mission across India.',
+        bio: 'Leading PlacioBridge Technologies and Nexo-Hire student career mission across India.',
         linkedin: 'https://placiobridge.com'
       },
       {

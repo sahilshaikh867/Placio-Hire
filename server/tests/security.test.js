@@ -12,7 +12,7 @@ dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 process.env.NODE_ENV = 'test';
 
 const { app } = await import('../index.js');
-const { sanitizeExternalUrl, stripHtmlToText } = await import('../externalFeedService.js');
+const { sanitizeExternalUrl, stripHtmlToText, isDirectCompanyCareerUrl } = await import('../externalFeedService.js');
 
 console.log('============================================================');
 console.log('PLACIO-HIRE DEFENSIVE SECURITY TEST SUITE');
@@ -188,30 +188,46 @@ async function executeTestSuite() {
     });
 
     // 11. Feed Source Registry & Config Discovery
-    await runTest('External Feed Registry: /api/feed/sources exposes safe status without leaking secrets', async () => {
+    await runTest('External Feed Registry: /api/feed/sources exposes direct official career providers cleanly', async () => {
       const res = await fetch(`${baseUrl}/api/feed/sources`);
       assert.strictEqual(res.status, 200, `Expected 200 OK, received ${res.status}`);
       const body = await res.json();
       assert.ok(Array.isArray(body.sources), 'Expected sources array');
+      assert.strictEqual(body.directCareerOnly, true, 'DIRECT_CAREER_ONLY must default to true');
       const ids = body.sources.map((s) => s.id);
-      for (const expected of ['placiobridge', 'jobsforce', 'greenhouse', 'lever', 'jooble']) {
-        assert.ok(ids.includes(expected), `Missing feed source: ${expected}`);
+      for (const expected of ['nexohire', 'greenhouse', 'lever']) {
+        assert.ok(ids.includes(expected), `Missing direct career source: ${expected}`);
       }
       assert.strictEqual(JSON.stringify(body).includes('JOOBLE_API_KEY='), false);
     });
 
-    // 12. External Job Slug Validation & Sanitization (SSRF / XSS Defense)
-    await runTest('External Feed Defense: Malformed ext-* IDs return 404 cleanly & URLs/HTML are sanitized', async () => {
+    // 12. External Job Slug Validation & Direct Official Career URL Defense
+    await runTest('External Feed Defense: Malformed IDs return 404 & 3rd-party sites / XSS URLs are blocked', async () => {
       const badSlugRes = await fetch(`${baseUrl}/api/jobs/ext-greenhouse-..%2F..%2Fetc__123`);
       assert.strictEqual(badSlugRes.status, 404, `Expected 404 for malformed external slug, received ${badSlugRes.status}`);
 
       assert.strictEqual(sanitizeExternalUrl('javascript:alert(1)'), null, 'javascript: URLs must be rejected');
       assert.strictEqual(sanitizeExternalUrl('data:text/html,<script>'), null, 'data: URLs must be rejected');
-      assert.strictEqual(sanitizeExternalUrl('https://jobs.lever.co/meesho/123'), 'https://jobs.lever.co/meesho/123');
+      assert.strictEqual(isDirectCompanyCareerUrl('https://jobsforceindia.com/apply/test'), false, '3rd-party aggregator URLs must be rejected');
+      assert.strictEqual(isDirectCompanyCareerUrl('https://jooble.org/j/12345'), false, '3rd-party Jooble redirect must be rejected');
+      assert.strictEqual(isDirectCompanyCareerUrl('https://stripe.com/jobs/search?gh_jid=8420283'), true, 'Direct company career URL must be allowed');
+      assert.strictEqual(isDirectCompanyCareerUrl('https://jobs.lever.co/meesho/123/apply'), true, 'Direct company Lever career portal must be allowed');
 
       const cleaned = stripHtmlToText('&lt;div&gt;&lt;p&gt;Hello &amp;amp; Welcome&lt;/p&gt;&lt;li&gt;Node.js&lt;/li&gt;&lt;/div&gt;');
       assert.ok(!cleaned.includes('<') && !cleaned.includes('>'), 'Stripped text must not contain raw HTML brackets');
       assert.ok(cleaned.includes('Node.js'), 'Clean content must be preserved');
+    });
+
+    // 13. Account Required Gate Before Accessing Apply URL
+    await runTest('Account Gate: Unauthenticated /api/jobs hides direct apply URLs until signed in', async () => {
+      const res = await fetch(`${baseUrl}/api/jobs?limit=5`);
+      assert.strictEqual(res.status, 200);
+      const jobs = await res.json();
+      assert.ok(Array.isArray(jobs));
+      for (const job of jobs) {
+        assert.strictEqual(job.external_application_url, null, 'Unauthenticated requests must not receive external_application_url');
+        assert.strictEqual(job.requires_auth_to_apply, true, 'requires_auth_to_apply must be true when logged out');
+      }
     });
 
   } finally {

@@ -1,4 +1,4 @@
-# Hire-Placio | Student & Fresher Jobs Portal
+# Nexo-Hire | Student & Fresher Jobs Portal
 **Powered by PlacioBridge Technologies LLP**
 
 A modern full-stack career and campus recruitment portal designed for students and fresh graduates, customized for **PlacioBridge Technologies LLP** ([placiobridge.com](https://placiobridge.com)).

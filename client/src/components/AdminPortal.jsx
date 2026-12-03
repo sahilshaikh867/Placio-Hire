@@ -319,7 +319,7 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
           <div className="admin-badge-lock">
             <Lock size={28} />
           </div>
-          <h2>Placio-Hire Admin Portal</h2>
+          <h2>Nexo-Hire Admin Portal</h2>
           <p className="admin-login-sub">
             Restricted to authorized PlacioBridge administrative personnel. Authentication requires single-use email OTP verification.
           </p>
@@ -1583,8 +1583,8 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
                       value={jobForm.application_method || 'both'}
                       onChange={(e) => setJobForm({ ...jobForm, application_method: e.target.value })}
                     >
-                      <option value="both">Both Placio-Hire Internal Apply &amp; Official External Page</option>
-                      <option value="internal">Placio-Hire Internal Apply Only</option>
+                      <option value="both">Both Nexo-Hire Internal Apply &amp; Official External Page</option>
+                      <option value="internal">Nexo-Hire Internal Apply Only</option>
                       <option value="external">Official Company Website Only (Redirect)</option>
                     </select>
                   </div>
@@ -1609,7 +1609,7 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
                         checked={jobForm.internal_application_enabled !== false}
                         onChange={(e) => setJobForm({ ...jobForm, internal_application_enabled: e.target.checked })}
                       />
-                      <span>Enable Placio-Hire One-Click Candidate Profile Submission</span>
+                      <span>Enable Nexo-Hire One-Click Candidate Profile Submission</span>
                     </label>
                   </div>
 
@@ -1724,7 +1724,7 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
                 </a>
               )}
               {previewJob.internal_application_enabled !== false && (
-                <button className="btn secondary">Apply via Placio-Hire</button>
+                <button className="btn secondary">Apply via Nexo-Hire</button>
               )}
             </div>
 

@@ -1,5 +1,5 @@
 /**
- * Password Strength and Policy Validator for Placio-Hire
+ * Password Strength and Policy Validator for Nexo-Hire
  * Complies with enterprise security requirements:
  * - Minimum 12 characters
  * - Uppercase, Lowercase, Number, and Special character checks

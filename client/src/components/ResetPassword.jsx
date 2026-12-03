@@ -195,7 +195,7 @@ export default function ResetPassword() {
           </div>
           <h2 style={{ fontSize: 22, margin: '0 0 8px' }}>Password Successfully Updated!</h2>
           <p style={{ color: 'var(--muted)', fontSize: 13.5, lineHeight: 1.6, marginBottom: 20 }}>
-            Your Placio-Hire account password has been securely reset. You will be automatically redirected to sign in in a few seconds.
+            Your Nexo-Hire account password has been securely reset. You will be automatically redirected to sign in in a few seconds.
           </p>
 
           <a href="#/login" className="btn full" style={{ textDecoration: 'none', display: 'block' }}>

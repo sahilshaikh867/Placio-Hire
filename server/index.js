@@ -5,8 +5,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import multer from 'multer';
 import dotenv from 'dotenv';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import crypto from 'crypto';
 import { supabase } from './supabaseClient.js';
 import { query } from './db.js';
+import { ensureDatabaseReady } from './bootstrapDb.js';
 import { calculateJobMatch } from './matchingEngine.js';
 import { emailService } from './emailService.js';
 import { captchaService } from './captchaService.js';
@@ -14,6 +18,8 @@ import { teamService } from './teamService.js';
 import { externalFeedService } from './externalFeedService.js';
 
 dotenv.config();
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me-nexohire-2026';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -49,7 +55,7 @@ app.use(cors({
     if (!origin || allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
-    return callback(new Error('Cross-Origin Request Blocked by Placio-Hire Security Policy.'));
+    return callback(new Error('Cross-Origin Request Blocked by Nexo-Hire Security Policy.'));
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -169,8 +175,92 @@ async function createAuditLog(adminUserId, action, entityType, entityId, oldData
 }
 
 // -----------------------------------------------------------------------------
-// AUTHENTICATION & AUTHORIZATION MIDDLEWARE
+// AUTHENTICATION & AUTHORIZATION HELPERS & MIDDLEWARE
 // -----------------------------------------------------------------------------
+function signAppToken({ id, email, role = 'candidate' }) {
+  return jwt.sign({ sub: id, email, role }, JWT_SECRET, { expiresIn: '7d' });
+}
+
+function isSupabaseNetworkError(err) {
+  if (!err) return false;
+  const msg = `${err.message || ''} ${err.name || ''} ${err.cause?.code || ''}`.toLowerCase();
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('enotfound') ||
+    msg.includes('econnrefused') ||
+    msg.includes('timeout') ||
+    err.status === 0 ||
+    err.status === 502 ||
+    err.status === 503
+  );
+}
+
+function hashOtp(email, otp) {
+  return crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`${email.trim().toLowerCase()}:${otp.trim()}`)
+    .digest('hex');
+}
+
+async function issueLocalOtp(normalizedEmail, role = 'candidate') {
+  const otpCode = crypto.randomInt(100000, 999999).toString();
+  const otpDigest = hashOtp(normalizedEmail, otpCode);
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+  await query(
+    `INSERT INTO public.otp_verifications (email, otp_hash, role, expires_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (email) DO UPDATE SET otp_hash = EXCLUDED.otp_hash, role = EXCLUDED.role, expires_at = EXCLUDED.expires_at, created_at = now()`,
+    [normalizedEmail, otpDigest, role, expiresAt]
+  );
+  return otpCode;
+}
+
+async function verifyLocalOtp(normalizedEmail, otpCode) {
+  const res = await query(
+    `SELECT * FROM public.otp_verifications WHERE email = $1 AND expires_at > now()`,
+    [normalizedEmail]
+  );
+  if (res.rows.length === 0) return null;
+  const expected = res.rows[0].otp_hash;
+  const actual = hashOtp(normalizedEmail, otpCode);
+  const expBuf = Buffer.from(expected, 'utf8');
+  const actBuf = Buffer.from(actual, 'utf8');
+  if (expBuf.length !== actBuf.length || !crypto.timingSafeEqual(expBuf, actBuf)) {
+    return null;
+  }
+  await query(`DELETE FROM public.otp_verifications WHERE email = $1`, [normalizedEmail]);
+  return res.rows[0];
+}
+
+async function resolveOrCreateLocalUser({ email, fullName, passwordHash = null }) {
+  const normalizedEmail = email.trim().toLowerCase();
+  const existing = await query(`SELECT id, email FROM auth.users WHERE email = $1`, [normalizedEmail]);
+  let userId = existing.rows[0]?.id;
+
+  if (!userId) {
+    userId = crypto.randomUUID();
+    await query(
+      `INSERT INTO auth.users (id, email, encrypted_password, raw_user_meta_data, email_confirmed_at)
+       VALUES ($1, $2, $3, $4::jsonb, now())
+       ON CONFLICT (email) DO NOTHING`,
+      [userId, normalizedEmail, passwordHash || '', JSON.stringify({ full_name: fullName || normalizedEmail.split('@')[0] })]
+    );
+    const recheck = await query(`SELECT id FROM auth.users WHERE email = $1`, [normalizedEmail]);
+    userId = recheck.rows[0]?.id || userId;
+  }
+
+  if (passwordHash) {
+    await query(
+      `INSERT INTO public.user_credentials (user_id, email, password_hash)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (email) DO NOTHING`,
+      [userId, normalizedEmail, passwordHash]
+    );
+  }
+
+  return { id: userId, email: normalizedEmail };
+}
+
 async function authenticateUser(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -180,8 +270,31 @@ async function authenticateUser(req, res, next) {
 
   const token = authHeader.split(' ')[1];
   try {
-    const { data: { user }, error } = await supabase.auth.getUser(token);
-    if (error || !user) {
+    let authUser = null;
+
+    // 1. Verify first-party Nexo-Hire JWT token when present
+    try {
+      const decoded = jwt.verify(token, JWT_SECRET);
+      if (decoded?.sub && decoded?.email) {
+        authUser = { id: decoded.sub, email: decoded.email };
+      }
+    } catch {
+      // Not a first-party JWT; fall back to Supabase JWT verification if active
+    }
+
+    // 2. Fallback to Supabase Auth when configured & reachable
+    if (!authUser && supabase) {
+      try {
+        const { data: { user }, error } = await supabase.auth.getUser(token);
+        if (!error && user) {
+          authUser = user;
+        }
+      } catch {
+        // Ignore upstream DNS/network failure
+      }
+    }
+
+    if (!authUser) {
       req.user = null;
       return next();
     }
@@ -189,29 +302,27 @@ async function authenticateUser(req, res, next) {
     // Check if user is an authorized admin in database
     const adminCheck = await query(
       `SELECT * FROM public.admin_users WHERE (user_id = $1 OR email = $2) AND is_active = TRUE`,
-      [user.id, user.email]
+      [authUser.id, authUser.email]
     );
 
     const isAdmin = adminCheck.rows.length > 0;
     const role = isAdmin ? 'admin' : 'candidate';
 
-    // If admin has no user_id bound yet, bind it
     if (isAdmin && !adminCheck.rows[0].user_id) {
       await query(
         `UPDATE public.admin_users SET user_id = $1 WHERE email = $2`,
-        [user.id, user.email]
+        [authUser.id, authUser.email]
       );
     }
 
-    // Fetch candidate profile
     const profileRes = await query(
       `SELECT * FROM public.profiles WHERE user_id = $1`,
-      [user.id]
+      [authUser.id]
     );
 
     req.user = {
-      id: user.id,
-      email: user.email,
+      id: authUser.id,
+      email: authUser.email,
       role,
       profile: profileRes.rows[0] || null
     };
@@ -257,30 +368,36 @@ app.post('/api/auth/request-otp', otpIpRateLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Valid email address is required.' });
   }
 
-  // Rate Limiting & Cooldown (60 seconds)
+  const normalizedEmail = email.trim().toLowerCase();
   const now = Date.now();
-  const lastRequest = otpCooldowns.get(email) || 0;
+  const lastRequest = otpCooldowns.get(normalizedEmail) || 0;
   if (now - lastRequest < 60000) {
     const remaining = Math.ceil((60000 - (now - lastRequest)) / 1000);
     return res.status(429).json({ error: `Please wait ${remaining} seconds before requesting a new OTP.` });
   }
 
   try {
-    // Generate single-use Supabase magic link / OTP
-    const linkRes = await supabase.auth.admin.generateLink({
-      type: 'magiclink',
-      email: email.trim().toLowerCase()
-    });
+    await ensureDatabaseReady();
+    let otpCode = '';
 
-    if (linkRes.error) {
-      return res.status(400).json({ error: linkRes.error.message });
+    if (supabase) {
+      const linkRes = await supabase.auth.admin.generateLink({
+        type: 'magiclink',
+        email: normalizedEmail
+      });
+      if (!linkRes.error) {
+        otpCode = linkRes.data?.properties?.email_otp || '';
+      } else if (!isSupabaseNetworkError(linkRes.error)) {
+        return res.status(400).json({ error: linkRes.error.message });
+      }
     }
 
-    otpCooldowns.set(email, now);
-    const otpCode = linkRes.data?.properties?.email_otp || '';
+    if (!otpCode) {
+      otpCode = await issueLocalOtp(normalizedEmail, 'candidate');
+    }
 
-    // Send OTP via emailService
-    await emailService.sendOtp({ email, otp: otpCode, role: 'candidate' });
+    otpCooldowns.set(normalizedEmail, now);
+    await emailService.sendOtp({ email: normalizedEmail, otp: otpCode, role: 'candidate' });
 
     res.json({
       ok: true,
@@ -301,44 +418,69 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     return res.status(400).json({ error: 'Email and OTP code are required.' });
   }
 
-  try {
-    const verifyRes = await supabase.auth.verifyOtp({
-      email: email.trim().toLowerCase(),
-      token: otp.trim(),
-      type: 'email'
-    });
+  const normalizedEmail = email.trim().toLowerCase();
 
-    if (verifyRes.error || !verifyRes.data?.session) {
-      return res.status(400).json({ error: verifyRes.error?.message || 'Invalid or expired OTP code.' });
+  try {
+    await ensureDatabaseReady();
+    let user = null;
+    let token = null;
+
+    if (supabase) {
+      try {
+        const verifyRes = await supabase.auth.verifyOtp({
+          email: normalizedEmail,
+          token: otp.trim(),
+          type: 'email'
+        });
+        if (!verifyRes.error && verifyRes.data?.session) {
+          user = verifyRes.data.user;
+          token = verifyRes.data.session.access_token;
+        } else if (verifyRes.error && !isSupabaseNetworkError(verifyRes.error)) {
+          // Try local OTP verification in case OTP was issued via local fallback
+          const localMatch = await verifyLocalOtp(normalizedEmail, otp);
+          if (!localMatch) {
+            return res.status(400).json({ error: verifyRes.error.message || 'Invalid or expired OTP code.' });
+          }
+        }
+      } catch {
+        // Fall through to local OTP verification
+      }
     }
 
-    const { user, session } = verifyRes.data;
+    if (!user) {
+      const localMatch = await verifyLocalOtp(normalizedEmail, otp);
+      if (!localMatch) {
+        return res.status(400).json({ error: 'Invalid or expired OTP code.' });
+      }
+      user = await resolveOrCreateLocalUser({ email: normalizedEmail });
+    }
 
-    // Check admin status
     const adminCheck = await query(
       `SELECT * FROM public.admin_users WHERE (user_id = $1 OR email = $2) AND is_active = TRUE`,
-      [user.id, user.email]
+      [user.id, normalizedEmail]
     );
     const role = adminCheck.rows.length > 0 ? 'admin' : 'candidate';
 
-    // Ensure profile row exists
     let profileRes = await query(`SELECT * FROM public.profiles WHERE user_id = $1`, [user.id]);
     if (profileRes.rows.length === 0) {
-      const ins = await query(
+      profileRes = await query(
         `INSERT INTO public.profiles (user_id, email, full_name, profile_completion)
          VALUES ($1, $2, $3, 20)
          RETURNING *`,
-        [user.id, user.email, user.user_metadata?.full_name || user.email.split('@')[0]]
+        [user.id, normalizedEmail, user.user_metadata?.full_name || normalizedEmail.split('@')[0]]
       );
-      profileRes = ins;
+    }
+
+    if (!token) {
+      token = signAppToken({ id: user.id, email: normalizedEmail, role });
     }
 
     res.json({
       ok: true,
-      token: session.access_token,
+      token,
       user: {
         id: user.id,
-        email: user.email,
+        email: normalizedEmail,
         name: profileRes.rows[0].full_name,
         role,
         completionPercentage: profileRes.rows[0].profile_completion || 20
@@ -356,41 +498,89 @@ app.post('/api/auth/register', registerRateLimiter, async (req, res) => {
   if (!email || !password || !name) {
     return res.status(400).json({ error: 'Full name, email, and password are required.' });
   }
+  if (String(password).length < 6) {
+    return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const cleanName = name.trim();
 
   try {
-    const { data, error } = await supabase.auth.admin.createUser({
-      email: email.trim().toLowerCase(),
-      password,
-      email_confirm: true,
-      user_metadata: { full_name: name }
-    });
+    await ensureDatabaseReady();
 
-    if (error) {
-      return res.status(400).json({ error: error.message });
+    let userId = null;
+    let token = null;
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    // Check duplicate in local credentials first
+    const existingCred = await query(`SELECT user_id FROM public.user_credentials WHERE email = $1`, [normalizedEmail]);
+    if (existingCred.rows.length > 0) {
+      return res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
     }
 
-    // Insert profile
-    const prof = await query(
+    // Attempt Supabase Auth registration when online, with clean fallback to built-in PostgreSQL auth
+    let useLocalAuth = !supabase;
+    if (supabase) {
+      try {
+        const { data, error } = await supabase.auth.admin.createUser({
+          email: normalizedEmail,
+          password,
+          email_confirm: true,
+          user_metadata: { full_name: cleanName }
+        });
+
+        if (error) {
+          if (isSupabaseNetworkError(error)) {
+            useLocalAuth = true;
+          } else {
+            return res.status(400).json({ error: error.message });
+          }
+        } else if (data?.user) {
+          userId = data.user.id;
+          const signInRes = await supabase.auth.signInWithPassword({ email: normalizedEmail, password });
+          token = signInRes.data?.session?.access_token || null;
+        }
+      } catch {
+        useLocalAuth = true;
+      }
+    }
+
+    if (useLocalAuth || !userId) {
+      const localUser = await resolveOrCreateLocalUser({
+        email: normalizedEmail,
+        fullName: cleanName,
+        passwordHash
+      });
+      userId = localUser.id;
+    } else {
+      // Save credential copy so local JWT login also succeeds reliably
+      await query(
+        `INSERT INTO public.user_credentials (user_id, email, password_hash)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (email) DO NOTHING`,
+        [userId, normalizedEmail, passwordHash]
+      );
+    }
+
+    await query(
       `INSERT INTO public.profiles (user_id, email, full_name, profile_completion)
        VALUES ($1, $2, $3, 20)
        ON CONFLICT (user_id) DO UPDATE SET full_name = EXCLUDED.full_name
        RETURNING *`,
-      [data.user.id, email.trim().toLowerCase(), name.trim()]
+      [userId, normalizedEmail, cleanName]
     );
 
-    // Sign in to create a real session token
-    const signInRes = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
-      password
-    });
+    if (!token) {
+      token = signAppToken({ id: userId, email: normalizedEmail, role: 'candidate' });
+    }
 
     res.json({
       ok: true,
-      token: signInRes.data?.session?.access_token || null,
+      token,
       user: {
-        id: data.user.id,
-        email: data.user.email,
-        name,
+        id: userId,
+        email: normalizedEmail,
+        name: cleanName,
         role: 'candidate',
         completionPercentage: 20
       }
@@ -408,33 +598,65 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Email and password are required.' });
   }
 
-  try {
-    const signInRes = await supabase.auth.signInWithPassword({
-      email: email.trim().toLowerCase(),
-      password
-    });
+  const normalizedEmail = email.trim().toLowerCase();
 
-    if (signInRes.error || !signInRes.data?.session) {
-      return res.status(401).json({ error: signInRes.error?.message || 'Invalid email or password.' });
+  try {
+    await ensureDatabaseReady();
+
+    let user = null;
+    let token = null;
+
+    // 1. Try local PostgreSQL bcrypt verification first
+    const credRes = await query(`SELECT user_id, email, password_hash FROM public.user_credentials WHERE email = $1`, [normalizedEmail]);
+    if (credRes.rows.length > 0) {
+      const cred = credRes.rows[0];
+      const matched = await bcrypt.compare(password, cred.password_hash);
+      if (!matched) {
+        return res.status(401).json({ error: 'Invalid email or password.' });
+      }
+      user = { id: cred.user_id, email: cred.email };
     }
 
-    const { user, session } = signInRes.data;
+    // 2. Fallback to Supabase Auth if user was registered in Supabase directly
+    if (!user && supabase) {
+      try {
+        const signInRes = await supabase.auth.signInWithPassword({
+          email: normalizedEmail,
+          password
+        });
+        if (!signInRes.error && signInRes.data?.session) {
+          user = signInRes.data.user;
+          token = signInRes.data.session.access_token;
+        } else if (signInRes.error && !isSupabaseNetworkError(signInRes.error)) {
+          return res.status(401).json({ error: signInRes.error.message || 'Invalid email or password.' });
+        }
+      } catch {
+        // Ignore upstream DNS/network failure
+      }
+    }
+
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
 
     const adminCheck = await query(
       `SELECT * FROM public.admin_users WHERE (user_id = $1 OR email = $2) AND is_active = TRUE`,
-      [user.id, user.email]
+      [user.id, normalizedEmail]
     );
     const role = adminCheck.rows.length > 0 ? 'admin' : 'candidate';
 
     const prof = await query(`SELECT * FROM public.profiles WHERE user_id = $1`, [user.id]);
+    if (!token) {
+      token = signAppToken({ id: user.id, email: normalizedEmail, role });
+    }
 
     res.json({
       ok: true,
-      token: session.access_token,
+      token,
       user: {
         id: user.id,
-        email: user.email,
-        name: prof.rows[0]?.full_name || user.email.split('@')[0],
+        email: normalizedEmail,
+        name: prof.rows[0]?.full_name || normalizedEmail.split('@')[0],
         role,
         completionPercentage: prof.rows[0]?.profile_completion || 20
       }
@@ -464,54 +686,68 @@ app.post('/api/admin/auth/request-otp', otpIpRateLimiter, async (req, res) => {
 
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Strict check against admin_users table (maximum 3 active admins)
-  const adminCheck = await query(
-    `SELECT * FROM public.admin_users WHERE email = $1 AND is_active = TRUE`,
-    [normalizedEmail]
-  );
-
-  if (adminCheck.rows.length === 0) {
-    return res.status(403).json({
-      error: 'Unauthorized: This email is not provisioned as an active administrator.'
-    });
-  }
-
-  // Rate Limiting & Cooldown
-  const now = Date.now();
-  const lastRequest = otpCooldowns.get(normalizedEmail) || 0;
-  if (now - lastRequest < 60000) {
-    const remaining = Math.ceil((60000 - (now - lastRequest)) / 1000);
-    return res.status(429).json({ error: `Please wait ${remaining} seconds before requesting a new admin OTP.` });
-  }
-
   try {
-    let linkRes = await supabase.auth.admin.generateLink({
-      type: 'magiclink',
-      email: normalizedEmail
-    });
+    await ensureDatabaseReady();
 
-    if (linkRes.error) {
-      // If user not found in auth.users, create them first
-      if (linkRes.error.message?.toLowerCase().includes('not found') || linkRes.error.status === 404) {
-        await supabase.auth.admin.createUser({
-          email: normalizedEmail,
-          email_confirm: true,
-          user_metadata: { role: 'admin' }
-        });
-        linkRes = await supabase.auth.admin.generateLink({
+    // Strict check against admin_users table (maximum 3 active admins)
+    const adminCheck = await query(
+      `SELECT * FROM public.admin_users WHERE email = $1 AND is_active = TRUE`,
+      [normalizedEmail]
+    );
+
+    if (adminCheck.rows.length === 0) {
+      return res.status(403).json({
+        error: 'Unauthorized: This email is not provisioned as an active administrator.'
+      });
+    }
+
+    // Rate Limiting & Cooldown
+    const now = Date.now();
+    const lastRequest = otpCooldowns.get(normalizedEmail) || 0;
+    if (now - lastRequest < 60000) {
+      const remaining = Math.ceil((60000 - (now - lastRequest)) / 1000);
+      return res.status(429).json({ error: `Please wait ${remaining} seconds before requesting a new admin OTP.` });
+    }
+
+    let otpCode = '';
+
+    if (supabase) {
+      try {
+        let linkRes = await supabase.auth.admin.generateLink({
           type: 'magiclink',
           email: normalizedEmail
         });
-      }
-      if (linkRes.error) {
-        return res.status(400).json({ error: linkRes.error.message });
+
+        if (linkRes.error && !isSupabaseNetworkError(linkRes.error)) {
+          if (linkRes.error.message?.toLowerCase().includes('not found') || linkRes.error.status === 404) {
+            await supabase.auth.admin.createUser({
+              email: normalizedEmail,
+              email_confirm: true,
+              user_metadata: { role: 'admin' }
+            });
+            linkRes = await supabase.auth.admin.generateLink({
+              type: 'magiclink',
+              email: normalizedEmail
+            });
+          }
+          if (linkRes.error && !isSupabaseNetworkError(linkRes.error)) {
+            return res.status(400).json({ error: linkRes.error.message });
+          }
+        }
+
+        if (!linkRes.error) {
+          otpCode = linkRes.data?.properties?.email_otp || '';
+        }
+      } catch {
+        // Fall through to local OTP generation
       }
     }
 
-    otpCooldowns.set(normalizedEmail, now);
-    const otpCode = linkRes.data?.properties?.email_otp || '';
+    if (!otpCode) {
+      otpCode = await issueLocalOtp(normalizedEmail, 'admin');
+    }
 
-    // Send OTP via emailService
+    otpCooldowns.set(normalizedEmail, now);
     await emailService.sendOtp({ email: normalizedEmail, otp: otpCode, role: 'admin' });
 
     res.json({
@@ -534,44 +770,67 @@ app.post('/api/admin/auth/verify-otp', async (req, res) => {
 
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Re-verify database authorization
-  const adminCheck = await query(
-    `SELECT * FROM public.admin_users WHERE email = $1 AND is_active = TRUE`,
-    [normalizedEmail]
-  );
-
-  if (adminCheck.rows.length === 0) {
-    return res.status(403).json({ error: 'Access denied: Account is not an authorized administrator.' });
-  }
-
   try {
-    const verifyRes = await supabase.auth.verifyOtp({
-      email: normalizedEmail,
-      token: otp.trim(),
-      type: 'email'
-    });
+    await ensureDatabaseReady();
 
-    if (verifyRes.error || !verifyRes.data?.session) {
-      return res.status(400).json({ error: verifyRes.error?.message || 'Invalid or expired administrator OTP code.' });
+    const adminCheck = await query(
+      `SELECT * FROM public.admin_users WHERE email = $1 AND is_active = TRUE`,
+      [normalizedEmail]
+    );
+
+    if (adminCheck.rows.length === 0) {
+      return res.status(403).json({ error: 'Access denied: Account is not an authorized administrator.' });
     }
 
-    const { user, session } = verifyRes.data;
+    let user = null;
+    let token = null;
 
-    // Bind user_id in admin_users if empty
+    if (supabase) {
+      try {
+        const verifyRes = await supabase.auth.verifyOtp({
+          email: normalizedEmail,
+          token: otp.trim(),
+          type: 'email'
+        });
+        if (!verifyRes.error && verifyRes.data?.session) {
+          user = verifyRes.data.user;
+          token = verifyRes.data.session.access_token;
+        } else if (verifyRes.error && !isSupabaseNetworkError(verifyRes.error)) {
+          const localMatch = await verifyLocalOtp(normalizedEmail, otp);
+          if (!localMatch) {
+            return res.status(400).json({ error: verifyRes.error.message || 'Invalid or expired administrator OTP code.' });
+          }
+        }
+      } catch {
+        // Fall back to local OTP verification
+      }
+    }
+
+    if (!user) {
+      const localMatch = await verifyLocalOtp(normalizedEmail, otp);
+      if (!localMatch) {
+        return res.status(400).json({ error: 'Invalid or expired administrator OTP code.' });
+      }
+      user = await resolveOrCreateLocalUser({ email: normalizedEmail, fullName: adminCheck.rows[0].name });
+    }
+
     await query(
       `UPDATE public.admin_users SET user_id = $1 WHERE email = $2`,
       [user.id, normalizedEmail]
     );
 
-    // Create Audit Log for Admin Login
     await createAuditLog(user.id, 'admin_login', 'auth', user.id, null, { email: normalizedEmail, timestamp: new Date().toISOString() });
+
+    if (!token) {
+      token = signAppToken({ id: user.id, email: normalizedEmail, role: 'admin' });
+    }
 
     res.json({
       ok: true,
-      token: session.access_token,
+      token,
       user: {
         id: user.id,
-        email: user.email,
+        email: normalizedEmail,
         name: adminCheck.rows[0].name,
         role: 'admin'
       }
@@ -1098,13 +1357,24 @@ app.get('/api/feed/sources', (req, res) => {
   res.json(externalFeedService.getFeedSourcesStatus());
 });
 
-// Public Job Search (Local Verified Roles + JobsForce India, Greenhouse, Lever, Jooble)
+// Public Job Search (Local Verified Roles + Direct Company Career Feeds)
 app.get('/api/jobs', async (req, res) => {
   const { search = '', type = '', workplace = '', location = '', source = '', fresher = '', includeExternal = 'true', limit = '60' } = req.query;
   const fresherOnly = fresher === 'true' || fresher === '1';
+  const isAuthenticated = Boolean(req.user);
+
+  const maskApplyUrl = (job) => {
+    const hasOfficialApply = Boolean(job.external_application_url);
+    return {
+      ...job,
+      external_application_url: isAuthenticated ? job.external_application_url : null,
+      has_external_apply: hasOfficialApply,
+      requires_auth_to_apply: !isAuthenticated
+    };
+  };
 
   const fetchLocalJobs = async () => {
-    if (source && source !== 'placiobridge') return [];
+    if (source && source !== 'nexohire' && source !== 'placiobridge') return [];
 
     let sql = `
       SELECT j.*, 
@@ -1144,7 +1414,7 @@ app.get('/api/jobs', async (req, res) => {
       const result = await query(sql, params);
       const mapped = result.rows.map(r => {
         const fresherFriendly = /fresher|0[–-]1|0[–-]2|intern/i.test(`${r.experience_required || ''} ${r.job_type || ''} ${r.title || ''}`);
-        return {
+        return maskApplyUrl({
           id: r.id,
           title: r.title,
           company: r.company_name,
@@ -1176,11 +1446,11 @@ app.get('/api/jobs', async (req, res) => {
           status: r.status,
           is_expired: Boolean(r.is_expired || (r.application_deadline && new Date(r.application_deadline) < new Date())),
           published: r.status === 'published' ? 1 : 0,
-          source: 'placiobridge',
-          source_label: 'PlacioBridge Verified',
+          source: 'nexohire',
+          source_label: 'Nexo-Hire Verified',
           is_external: false,
           fresher_friendly: fresherFriendly
-        };
+        });
       });
 
       return fresherOnly ? mapped.filter(j => j.fresher_friendly) : mapped;
@@ -1191,7 +1461,7 @@ app.get('/api/jobs', async (req, res) => {
   };
 
   try {
-    const shouldFetchExternal = includeExternal !== 'false' && source !== 'placiobridge';
+    const shouldFetchExternal = includeExternal !== 'false' && source !== 'nexohire' && source !== 'placiobridge';
     const [localJobs, externalJobs] = await Promise.all([
       fetchLocalJobs(),
       shouldFetchExternal
@@ -1207,16 +1477,27 @@ app.get('/api/jobs', async (req, res) => {
         : Promise.resolve([])
     ]);
 
-    res.json([...localJobs, ...externalJobs]);
+    res.json([...localJobs, ...externalJobs.map(maskApplyUrl)]);
   } catch (err) {
     console.error('[GET /api/jobs ERROR]', err);
     res.status(500).json({ error: 'Failed to retrieve jobs.' });
   }
 });
 
-// Single Job Details (Supports both local UUIDs and ext-* feed IDs)
+// Single Job Details (Requires authentication before revealing external career apply URL)
 app.get('/api/jobs/:id', async (req, res) => {
   const { id } = req.params;
+  const isAuthenticated = Boolean(req.user);
+
+  const maskDetailApplyUrl = (job) => {
+    const hasOfficialApply = Boolean(job.external_application_url);
+    return {
+      ...job,
+      external_application_url: isAuthenticated ? job.external_application_url : null,
+      has_external_apply: hasOfficialApply,
+      requires_auth_to_apply: !isAuthenticated
+    };
+  };
 
   try {
     if (id && id.startsWith('ext-')) {
@@ -1224,7 +1505,7 @@ app.get('/api/jobs/:id', async (req, res) => {
       if (!extJob) {
         return res.status(404).json({ error: 'External job listing not found or expired.' });
       }
-      return res.json(extJob);
+      return res.json(maskDetailApplyUrl(extJob));
     }
 
     if (!UUID_REGEX.test(id)) {
@@ -1252,7 +1533,7 @@ app.get('/api/jobs/:id', async (req, res) => {
     const r = jobRes.rows[0];
     const eduReq = r.education_reqs?.[0] || {};
 
-    res.json({
+    res.json(maskDetailApplyUrl({
       id: r.id,
       title: r.title,
       company: r.company_name,
@@ -1284,15 +1565,15 @@ app.get('/api/jobs/:id', async (req, res) => {
       status: r.status,
       is_expired: Boolean(r.is_expired || (r.application_deadline && new Date(r.application_deadline) < new Date())),
       published: r.status === 'published' ? 1 : 0,
-      source: 'placiobridge',
-      source_label: 'PlacioBridge Verified',
+      source: 'nexohire',
+      source_label: 'Nexo-Hire Verified',
       is_external: false,
       edu_degree: eduReq.degree || '',
       edu_branches: eduReq.branch || '',
       edu_min_cgpa: eduReq.minimum_cgpa || '',
       edu_grad_years: eduReq.graduation_year_from ? `${eduReq.graduation_year_from}–${eduReq.graduation_year_to}` : '',
       edu_eligibility_mandatory: eduReq.is_mandatory ? 1 : 0
-    });
+    }));
   } catch (err) {
     console.error('[GET /api/jobs/:id ERROR]', err);
     res.status(500).json({ error: 'Failed to retrieve job details.' });
@@ -2487,7 +2768,7 @@ app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
     status: 'healthy',
-    service: 'placio-hire',
+    service: 'nexo-hire',
     timestamp: new Date().toISOString()
   });
 });
@@ -2503,7 +2784,10 @@ app.get('*', (req, res, next) => {
 
 if (process.env.NODE_ENV !== 'test') {
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Hire-Placio Production Backend active on http://0.0.0.0:${PORT}`);
+    console.log(`Nexo-Hire Production Backend active on http://0.0.0.0:${PORT}`);
+    ensureDatabaseReady().catch((err) => {
+      console.warn('[STARTUP DB CHECK]', err.message);
+    });
   });
 }
 

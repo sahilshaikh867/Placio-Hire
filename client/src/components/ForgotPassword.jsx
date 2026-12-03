@@ -58,7 +58,7 @@ export default function ForgotPassword() {
         </div>
         <h2>Reset Your Password</h2>
         <p>
-          Enter the email address associated with your Hire-Placio student, teacher, or recruiter account. We'll send you secure recovery instructions.
+          Enter the email address associated with your Nexo-Hire student, teacher, or recruiter account. We'll send you secure recovery instructions.
         </p>
 
         {error && (
