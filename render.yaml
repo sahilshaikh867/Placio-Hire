@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: placio-hire
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: EXTERNAL_FEEDS_ENABLED
+        value: "true"
+      - key: FEED_INDIA_ONLY
+        value: "true"
+      - key: GREENHOUSE_BOARDS
+        value: groww,stripe,rubrik,coinbase,datadog
+      - key: LEVER_SITES
+        value: meesho,cred,paytm
+      - key: JOOBLE_API_URL
+        value: https://jooble.org/api
+      - key: JOOBLE_DAILY_LIMIT
+        value: "90"
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: VITE_SUPABASE_URL
+        sync: false
+      - key: VITE_SUPABASE_ANON_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        value: Placio-Hire Security <onboarding@resend.dev>
+      - key: ADMIN_EMAILS
+        value: sahilshaikhcse@gmail.com,admin@placiobridge.com,ceo@placiobridge.com
+      - key: JOOBLE_API_KEY
+        sync: false

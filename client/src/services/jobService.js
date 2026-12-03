@@ -1,16 +1,23 @@
 import { request } from './apiClient';
 
 export const jobService = {
-  // Public job search with filters
-  async getJobs({ search = '', type = '', workplace = '', location = '' } = {}) {
+  // Public job search with filters (Local + External Feeds)
+  async getJobs({ search = '', type = '', workplace = '', location = '', source = '', fresher = false } = {}) {
     const params = new URLSearchParams();
     if (search) params.append('search', search);
     if (type) params.append('type', type);
     if (workplace) params.append('workplace', workplace);
     if (location) params.append('location', location);
+    if (source) params.append('source', source);
+    if (fresher) params.append('fresher', 'true');
 
     const query = params.toString() ? `?${params.toString()}` : '';
     return request(`/jobs${query}`);
+  },
+
+  // Get feed provider configuration & live status
+  async getFeedSources() {
+    return request('/feed/sources');
   },
 
   // Get job details

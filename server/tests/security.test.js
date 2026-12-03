@@ -12,6 +12,7 @@ dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 process.env.NODE_ENV = 'test';
 
 const { app } = await import('../index.js');
+const { sanitizeExternalUrl, stripHtmlToText } = await import('../externalFeedService.js');
 
 console.log('============================================================');
 console.log('PLACIO-HIRE DEFENSIVE SECURITY TEST SUITE');
@@ -184,6 +185,33 @@ async function executeTestSuite() {
 
       assert.strictEqual(triggered429, true, 'Rate limiter must return HTTP 429 when threshold exceeded');
       assert.ok(retryAfterHeader !== null, 'HTTP 429 response must contain Retry-After header');
+    });
+
+    // 11. Feed Source Registry & Config Discovery
+    await runTest('External Feed Registry: /api/feed/sources exposes safe status without leaking secrets', async () => {
+      const res = await fetch(`${baseUrl}/api/feed/sources`);
+      assert.strictEqual(res.status, 200, `Expected 200 OK, received ${res.status}`);
+      const body = await res.json();
+      assert.ok(Array.isArray(body.sources), 'Expected sources array');
+      const ids = body.sources.map((s) => s.id);
+      for (const expected of ['placiobridge', 'jobsforce', 'greenhouse', 'lever', 'jooble']) {
+        assert.ok(ids.includes(expected), `Missing feed source: ${expected}`);
+      }
+      assert.strictEqual(JSON.stringify(body).includes('JOOBLE_API_KEY='), false);
+    });
+
+    // 12. External Job Slug Validation & Sanitization (SSRF / XSS Defense)
+    await runTest('External Feed Defense: Malformed ext-* IDs return 404 cleanly & URLs/HTML are sanitized', async () => {
+      const badSlugRes = await fetch(`${baseUrl}/api/jobs/ext-greenhouse-..%2F..%2Fetc__123`);
+      assert.strictEqual(badSlugRes.status, 404, `Expected 404 for malformed external slug, received ${badSlugRes.status}`);
+
+      assert.strictEqual(sanitizeExternalUrl('javascript:alert(1)'), null, 'javascript: URLs must be rejected');
+      assert.strictEqual(sanitizeExternalUrl('data:text/html,<script>'), null, 'data: URLs must be rejected');
+      assert.strictEqual(sanitizeExternalUrl('https://jobs.lever.co/meesho/123'), 'https://jobs.lever.co/meesho/123');
+
+      const cleaned = stripHtmlToText('&lt;div&gt;&lt;p&gt;Hello &amp;amp; Welcome&lt;/p&gt;&lt;li&gt;Node.js&lt;/li&gt;&lt;/div&gt;');
+      assert.ok(!cleaned.includes('<') && !cleaned.includes('>'), 'Stripped text must not contain raw HTML brackets');
+      assert.ok(cleaned.includes('Node.js'), 'Clean content must be preserved');
     });
 
   } finally {

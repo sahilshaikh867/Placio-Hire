@@ -20,7 +20,8 @@ import {
   Compass,
   CheckCircle2,
   Building,
-  Target
+  Target,
+  Globe
 } from 'lucide-react';
 
 import './styles.css';
@@ -414,30 +415,89 @@ function Jobs({ user }) {
   const getParams = () => {
     const raw = location.hash.includes('?') ? location.hash.split('?')[1] : '';
     const sp = new URLSearchParams(raw);
-    return { search: sp.get('search') || '', type: sp.get('type') || '' };
+    return {
+      search: sp.get('search') || '',
+      type: sp.get('type') || '',
+      workplace: sp.get('workplace') || '',
+      location: sp.get('location') || '',
+      source: sp.get('source') || '',
+      fresher: sp.get('fresher') === 'true'
+    };
   };
 
   const initial = getParams();
   const [jobs, setJobs] = useState([]);
   const [search, setSearch] = useState(initial.search);
+  const [locationFilter, setLocationFilter] = useState(initial.location);
+  const [debouncedText, setDebouncedText] = useState({ search: initial.search, location: initial.location });
   const [type, setType] = useState(initial.type);
+  const [workplace, setWorkplace] = useState(initial.workplace);
+  const [source, setSource] = useState(initial.source);
+  const [fresherOnly, setFresherOnly] = useState(initial.fresher);
+  const [feedSources, setFeedSources] = useState([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedText({ search, location: locationFilter });
+    }, 320);
+    return () => clearTimeout(timer);
+  }, [search, locationFilter]);
+
+  useEffect(() => {
+    jobService.getFeedSources()
+      .then((res) => setFeedSources(res?.sources || []))
+      .catch(() => setFeedSources([]));
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     setLoading(true);
-    jobService.getJobs({ search, type })
-      .then(setJobs)
-      .catch(() => setJobs([]))
-      .finally(() => setLoading(false));
-  }, [search, type]);
+    jobService.getJobs({
+      search: debouncedText.search,
+      location: debouncedText.location,
+      type,
+      workplace,
+      source,
+      fresher: fresherOnly
+    })
+      .then((data) => {
+        if (active) setJobs(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        if (active) setJobs([]);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [debouncedText.search, debouncedText.location, type, workplace, source, fresherOnly]);
+
+  const clearAllFilters = () => {
+    setSearch('');
+    setLocationFilter('');
+    setDebouncedText({ search: '', location: '' });
+    setType('');
+    setWorkplace('');
+    setSource('');
+    setFresherOnly(false);
+  };
+
+  const getSourceBadgeClass = (src) => {
+    if (src === 'jobsforce') return 'source-badge jobsforce';
+    if (src === 'greenhouse') return 'source-badge greenhouse';
+    if (src === 'lever') return 'source-badge lever';
+    if (src === 'jooble') return 'source-badge jooble';
+    return 'source-badge verified';
+  };
 
   return (
     <main className="page">
       <div className="pagehead">
         <div>
-          <div className="eyebrow">OPPORTUNITIES</div>
+          <div className="eyebrow">UNIFIED CAREER FEED</div>
           <h2>Open Tech Jobs &amp; Internships</h2>
-          <p>Verified roles with PlacioBridge Technologies and verified partner companies.</p>
+          <p>Curated PlacioBridge roles merged live with JobsForce India, Greenhouse, Lever &amp; Jooble partner feeds.</p>
         </div>
         {user ? (
           <a className="btn" href="#/dashboard">
@@ -459,6 +519,14 @@ function Jobs({ user }) {
             placeholder="Search title, company, skills (e.g. React, Python, Cloud)"
           />
         </div>
+        <div>
+          <MapPin />
+          <input
+            value={locationFilter}
+            onChange={(e) => setLocationFilter(e.target.value)}
+            placeholder="Location (e.g. Pune, Bengaluru, Remote)"
+          />
+        </div>
         <select value={type} onChange={(e) => setType(e.target.value)}>
           <option value="">All job types</option>
           <option>Full-time</option>
@@ -466,23 +534,72 @@ function Jobs({ user }) {
           <option>Part-time</option>
           <option>Contract</option>
         </select>
+        <select value={workplace} onChange={(e) => setWorkplace(e.target.value)}>
+          <option value="">All work modes</option>
+          <option>On-site</option>
+          <option>Hybrid</option>
+          <option>Remote</option>
+        </select>
+        <button
+          type="button"
+          className={`filter-toggle-btn ${fresherOnly ? 'active' : ''}`}
+          onClick={() => setFresherOnly(!fresherOnly)}
+        >
+          <Sparkles size={14} /> Fresher Friendly
+        </button>
       </div>
 
+      {feedSources.length > 0 && (
+        <div className="feed-sources-bar">
+          <button
+            type="button"
+            className={`feed-source-pill ${source === '' ? 'active' : ''}`}
+            onClick={() => setSource('')}
+          >
+            <Globe size={12} /> All Feeds ({jobs.length})
+          </button>
+          {feedSources.map((fs) => (
+            <button
+              type="button"
+              key={fs.id}
+              title={fs.description}
+              className={`feed-source-pill ${source === fs.id ? 'active' : ''}`}
+              onClick={() => setSource(source === fs.id ? '' : fs.id)}
+            >
+              <span className={`dot ${fs.configured ? '' : 'unconfigured'}`} />
+              {fs.name}
+            </button>
+          ))}
+        </div>
+      )}
+
       {loading ? (
-        <p style={{ color: 'var(--muted)' }}>Loading opportunities...</p>
+        <p style={{ color: 'var(--muted)' }}>Loading opportunities across partner feeds...</p>
       ) : jobs.length === 0 ? (
         <div style={{ padding: '50px 0', textAlign: 'center', color: 'var(--muted)' }}>
-          <p>No jobs found matching your search criteria.</p>
-          <button className="btn small" onClick={() => { setSearch(''); setType(''); }}>Clear Filters</button>
+          <p>
+            {source === 'jooble' && feedSources.find((s) => s.id === 'jooble' && !s.configured)
+              ? 'Jooble India feed requires JOOBLE_API_KEY in your server .env configuration.'
+              : 'No jobs found matching your search criteria.'}
+          </p>
+          <button className="btn small" onClick={clearAllFilters}>Clear Filters</button>
         </div>
       ) : (
         <div className="grid">
           {jobs.map((j) => (
             <a className="jobcard" href={'#/jobs/' + j.id} key={j.id}>
-              <div className="logo">{j.company ? j.company.slice(0, 1) : 'P'}</div>
+              <div className="logo">{j.company ? j.company.slice(0, 1).toUpperCase() : 'P'}</div>
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
                   <span className="muted" style={{ fontWeight: 600 }}>{j.company}</span>
+                  <span className={getSourceBadgeClass(j.source)}>
+                    {j.source_label || 'PlacioBridge Verified'}
+                  </span>
+                  {j.fresher_friendly && (
+                    <span style={{ fontSize: 10, background: '#f0fdf4', color: '#15803d', border: '1px solid #bbf7d0', padding: '2px 7px', borderRadius: 99, fontWeight: 700 }}>
+                      Fresher Friendly
+                    </span>
+                  )}
                   {j.is_expired ? (
                     <span className="status-tag expired" style={{ fontSize: 10, padding: '2px 8px' }}>Applications Closed</span>
                   ) : j.application_deadline ? (
@@ -491,7 +608,7 @@ function Jobs({ user }) {
                     </span>
                   ) : null}
                   {j.external_application_url && (
-                    <span style={{ fontSize: 11, background: '#f0fdf4', color: '#16a34a', padding: '2px 6px', borderRadius: 4, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    <span style={{ fontSize: 11, background: '#f8fafc', color: '#475569', border: '1px solid #e2e8f0', padding: '2px 6px', borderRadius: 4, display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                       Official Portal <ExternalLink size={10} />
                     </span>
                   )}
@@ -499,13 +616,14 @@ function Jobs({ user }) {
                 <h3>{j.title}</h3>
                 <p>
                   <MapPin /> {j.location} · <Briefcase /> {j.type} ({j.workplace})
+                  {j.experience && <span> · {j.experience}</span>}
                   {j.salary && <span> · {j.salary}</span>}
-                  {j.openings && <span> · {j.openings} Openings</span>}
                 </p>
                 <div className="tags">
                   {j.skills
                     ? j.skills
                         .split(',')
+                        .filter((s) => s.trim())
                         .slice(0, 4)
                         .map((s) => <span key={s.trim()}>{s.trim()}</span>)
                     : null}
@@ -524,26 +642,54 @@ function Job({ user }) {
   const parts = location.hash.split('/');
   const id = parts[2] ? parts[2].split('?')[0] : '';
   const [j, setJ] = useState(null);
+  const [loading, setLoading] = useState(true);
   const [applyModalOpen, setApplyModalOpen] = useState(false);
   const [applied, setApplied] = useState(false);
 
   useEffect(() => {
     if (id) {
+      setLoading(true);
       jobService.getJobById(id)
         .then(setJ)
-        .catch(() => setJ(null));
+        .catch(() => setJ(null))
+        .finally(() => setLoading(false));
     }
   }, [id]);
 
-  if (!j) return <main className="page">Loading job details...</main>;
+  if (loading) return <main className="page">Loading job details...</main>;
+  if (!j) {
+    return (
+      <main className="page">
+        <div className="panel" style={{ textAlign: 'center', padding: 40 }}>
+          <h3>Job Listing Unavailable</h3>
+          <p style={{ color: 'var(--muted)', marginBottom: 16 }}>
+            This listing may have expired or been closed by the employer.
+          </p>
+          <a className="btn small" href="#/jobs">Back to Open Jobs</a>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <main className="page">
       <div className="detail">
         <div className="detailtop">
-          <div className="logo big">{j.company ? j.company[0] : 'P'}</div>
+          <div className="logo big">{j.company ? j.company[0].toUpperCase() : 'P'}</div>
           <div>
-            <div className="muted">{j.company}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+              <span className="muted">{j.company}</span>
+              {j.source_label && (
+                <span className={`source-badge ${j.source || 'verified'}`}>
+                  {j.source_label}
+                </span>
+              )}
+              {j.fresher_friendly && (
+                <span style={{ fontSize: 11, background: '#f0fdf4', color: '#15803d', border: '1px solid #bbf7d0', padding: '2px 8px', borderRadius: 99, fontWeight: 700 }}>
+                  Fresher Friendly
+                </span>
+              )}
+            </div>
             <h2>{j.title}</h2>
             <p>
               <MapPin /> {j.location} · <Briefcase /> {j.type} · <Clock /> {j.experience}
@@ -597,6 +743,15 @@ function Job({ user }) {
             )}
           </div>
         </div>
+
+        {j.is_external && (
+          <div style={{ margin: '18px 35px 0', padding: '12px 16px', background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: 10, color: '#0369a1', fontSize: 13, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Globe size={16} />
+            <span>
+              This role is streamed live from <strong>{j.source_label}</strong>. Submitting your application opens the employer&apos;s official application portal.
+            </span>
+          </div>
+        )}
 
         {/* Highlight Metadata Banner */}
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14, margin: '20px 0', padding: '16px 20px', background: '#f8fafc', borderRadius: 12, border: '1px solid var(--line)' }}>

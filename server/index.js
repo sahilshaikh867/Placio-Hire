@@ -11,12 +11,16 @@ import { calculateJobMatch } from './matchingEngine.js';
 import { emailService } from './emailService.js';
 import { captchaService } from './captchaService.js';
 import { teamService } from './teamService.js';
+import { externalFeedService } from './externalFeedService.js';
 
 dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 8080;
+
+// Cloud proxy support (Render, Railway, Cloudflare, NGINX) for accurate req.ip rate limiting
+app.set('trust proxy', 1);
 
 // Security: Disable express fingerprinting & configure defensive HTTP headers
 app.disable('x-powered-by');
@@ -34,6 +38,9 @@ const allowedOrigins = [
   'http://localhost:3000',
   process.env.CLIENT_URL,
   process.env.FRONTEND_URL,
+  process.env.PUBLIC_URL,
+  process.env.RENDER_EXTERNAL_URL,
+  process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : null,
   'https://placiobridge.com'
 ].filter(Boolean);
 
@@ -1084,90 +1091,146 @@ app.get('/api/candidate/resume-url', requireAuth, async (req, res) => {
 // 5. JOBS, MATCHING ENGINE & APPLICATION FLOW
 // -----------------------------------------------------------------------------
 
-// Public Job Search
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Feed Source Status & Diagnostics
+app.get('/api/feed/sources', (req, res) => {
+  res.json(externalFeedService.getFeedSourcesStatus());
+});
+
+// Public Job Search (Local Verified Roles + JobsForce India, Greenhouse, Lever, Jooble)
 app.get('/api/jobs', async (req, res) => {
-  const { search, type, workplace, location } = req.query;
+  const { search = '', type = '', workplace = '', location = '', source = '', fresher = '', includeExternal = 'true', limit = '60' } = req.query;
+  const fresherOnly = fresher === 'true' || fresher === '1';
 
-  let sql = `
-    SELECT j.*, 
-      COALESCE(
-        (SELECT json_agg(json_build_object('id', s.id, 'name', s.name, 'is_required', js.is_required))
-         FROM public.job_skills js JOIN public.skills s ON js.skill_id = s.id WHERE js.job_id = j.id), '[]'::json
-      ) as skills_list,
-      COALESCE(
-        (SELECT json_agg(row_to_json(jer.*))
-         FROM public.job_education_requirements jer WHERE jer.job_id = j.id), '[]'::json
-      ) as education_reqs
-    FROM public.jobs j
-    WHERE j.status = 'published'
-  `;
-  const params = [];
+  const fetchLocalJobs = async () => {
+    if (source && source !== 'placiobridge') return [];
 
-  if (search) {
-    params.push(`%${search}%`);
-    sql += ` AND (j.title ILIKE $${params.length} OR j.company_name ILIKE $${params.length} OR j.description ILIKE $${params.length})`;
-  }
-  if (type) {
-    params.push(type);
-    sql += ` AND j.job_type = $${params.length}`;
-  }
-  if (workplace) {
-    params.push(workplace);
-    sql += ` AND j.work_mode = $${params.length}`;
-  }
-  if (location) {
-    params.push(`%${location}%`);
-    sql += ` AND j.location ILIKE $${params.length}`;
-  }
+    let sql = `
+      SELECT j.*, 
+        COALESCE(
+          (SELECT json_agg(json_build_object('id', s.id, 'name', s.name, 'is_required', js.is_required))
+           FROM public.job_skills js JOIN public.skills s ON js.skill_id = s.id WHERE js.job_id = j.id), '[]'::json
+        ) as skills_list,
+        COALESCE(
+          (SELECT json_agg(row_to_json(jer.*))
+           FROM public.job_education_requirements jer WHERE jer.job_id = j.id), '[]'::json
+        ) as education_reqs
+      FROM public.jobs j
+      WHERE j.status = 'published'
+    `;
+    const params = [];
 
-  sql += ` ORDER BY j.created_at DESC`;
+    if (search) {
+      params.push(`%${search}%`);
+      sql += ` AND (j.title ILIKE $${params.length} OR j.company_name ILIKE $${params.length} OR j.description ILIKE $${params.length})`;
+    }
+    if (type) {
+      params.push(type);
+      sql += ` AND j.job_type = $${params.length}`;
+    }
+    if (workplace) {
+      params.push(workplace);
+      sql += ` AND j.work_mode = $${params.length}`;
+    }
+    if (location) {
+      params.push(`%${location}%`);
+      sql += ` AND j.location ILIKE $${params.length}`;
+    }
+
+    sql += ` ORDER BY j.created_at DESC`;
+
+    try {
+      const result = await query(sql, params);
+      const mapped = result.rows.map(r => {
+        const fresherFriendly = /fresher|0[–-]1|0[–-]2|intern/i.test(`${r.experience_required || ''} ${r.job_type || ''} ${r.title || ''}`);
+        return {
+          id: r.id,
+          title: r.title,
+          company: r.company_name,
+          logo: r.company_logo_path,
+          location: r.location,
+          type: r.job_type,
+          workplace: r.work_mode,
+          salary: r.salary_min && r.salary_max ? `₹${r.salary_min}–${r.salary_max} LPA` : (r.stipend ? `₹${r.stipend}/month` : 'Competitive'),
+          salary_min: r.salary_min,
+          salary_max: r.salary_max,
+          salary_period: r.salary_period || 'Annual',
+          stipend: r.stipend,
+          experience: r.experience_required,
+          skills: (r.skills_list || []).map(s => s.name).join(', '),
+          jd: r.description,
+          responsibilities: r.responsibilities,
+          requirements: r.requirements,
+          openings: r.openings,
+          created_at: r.created_at,
+          posting_date: r.posting_date || r.created_at,
+          application_opening_date: r.application_opening_date || r.created_at,
+          application_deadline: r.application_deadline,
+          application_method: r.application_method || 'both',
+          external_application_url: r.external_application_url || null,
+          internal_application_enabled: r.internal_application_enabled !== false,
+          qualification: r.qualification || '',
+          eligible_branches: r.eligible_branches || '',
+          min_cgpa: r.min_cgpa || null,
+          status: r.status,
+          is_expired: Boolean(r.is_expired || (r.application_deadline && new Date(r.application_deadline) < new Date())),
+          published: r.status === 'published' ? 1 : 0,
+          source: 'placiobridge',
+          source_label: 'PlacioBridge Verified',
+          is_external: false,
+          fresher_friendly: fresherFriendly
+        };
+      });
+
+      return fresherOnly ? mapped.filter(j => j.fresher_friendly) : mapped;
+    } catch (dbErr) {
+      console.warn('[GET /api/jobs LOCAL DB UNAVAILABLE]', dbErr.message);
+      return [];
+    }
+  };
 
   try {
-    const result = await query(sql, params);
-    const jobs = result.rows.map(r => ({
-      id: r.id,
-      title: r.title,
-      company: r.company_name,
-      logo: r.company_logo_path,
-      location: r.location,
-      type: r.job_type,
-      workplace: r.work_mode,
-      salary: r.salary_min && r.salary_max ? `₹${r.salary_min}–${r.salary_max} LPA` : (r.stipend ? `₹${r.stipend}/month` : 'Competitive'),
-      salary_min: r.salary_min,
-      salary_max: r.salary_max,
-      salary_period: r.salary_period || 'Annual',
-      stipend: r.stipend,
-      experience: r.experience_required,
-      skills: (r.skills_list || []).map(s => s.name).join(', '),
-      jd: r.description,
-      responsibilities: r.responsibilities,
-      requirements: r.requirements,
-      openings: r.openings,
-      created_at: r.created_at,
-      posting_date: r.posting_date || r.created_at,
-      application_opening_date: r.application_opening_date || r.created_at,
-      application_deadline: r.application_deadline,
-      application_method: r.application_method || 'both',
-      external_application_url: r.external_application_url || null,
-      internal_application_enabled: r.internal_application_enabled !== false,
-      qualification: r.qualification || '',
-      eligible_branches: r.eligible_branches || '',
-      min_cgpa: r.min_cgpa || null,
-      status: r.status,
-      is_expired: Boolean(r.is_expired || (r.application_deadline && new Date(r.application_deadline) < new Date())),
-      published: r.status === 'published' ? 1 : 0
-    }));
+    const shouldFetchExternal = includeExternal !== 'false' && source !== 'placiobridge';
+    const [localJobs, externalJobs] = await Promise.all([
+      fetchLocalJobs(),
+      shouldFetchExternal
+        ? externalFeedService.searchExternalJobs({
+            search,
+            type,
+            workplace,
+            location,
+            source,
+            fresher: fresherOnly,
+            limit: parseInt(limit, 10) || 60
+          })
+        : Promise.resolve([])
+    ]);
 
-    res.json(jobs);
+    res.json([...localJobs, ...externalJobs]);
   } catch (err) {
     console.error('[GET /api/jobs ERROR]', err);
     res.status(500).json({ error: 'Failed to retrieve jobs.' });
   }
 });
 
-// Single Job Details
+// Single Job Details (Supports both local UUIDs and ext-* feed IDs)
 app.get('/api/jobs/:id', async (req, res) => {
+  const { id } = req.params;
+
   try {
+    if (id && id.startsWith('ext-')) {
+      const extJob = await externalFeedService.getExternalJobById(id);
+      if (!extJob) {
+        return res.status(404).json({ error: 'External job listing not found or expired.' });
+      }
+      return res.json(extJob);
+    }
+
+    if (!UUID_REGEX.test(id)) {
+      return res.status(404).json({ error: 'Job not found.' });
+    }
+
     const jobRes = await query(`
       SELECT j.*, 
         COALESCE(
@@ -1180,7 +1243,7 @@ app.get('/api/jobs/:id', async (req, res) => {
         ) as education_reqs
       FROM public.jobs j
       WHERE j.id = $1
-    `, [req.params.id]);
+    `, [id]);
 
     if (jobRes.rows.length === 0) {
       return res.status(404).json({ error: 'Job not found.' });
@@ -1221,6 +1284,9 @@ app.get('/api/jobs/:id', async (req, res) => {
       status: r.status,
       is_expired: Boolean(r.is_expired || (r.application_deadline && new Date(r.application_deadline) < new Date())),
       published: r.status === 'published' ? 1 : 0,
+      source: 'placiobridge',
+      source_label: 'PlacioBridge Verified',
+      is_external: false,
       edu_degree: eduReq.degree || '',
       edu_branches: eduReq.branch || '',
       edu_min_cgpa: eduReq.minimum_cgpa || '',
@@ -1239,20 +1305,49 @@ app.get('/api/jobs/:id/match', requireAuth, async (req, res) => {
     const jobId = req.params.id;
     const userId = req.user.id;
 
-    // Load Job with Requirements
-    const [jobRes, eduReqRes, skillReqRes] = await Promise.all([
-      query(`SELECT * FROM public.jobs WHERE id = $1`, [jobId]),
-      query(`SELECT * FROM public.job_education_requirements WHERE job_id = $1`, [jobId]),
-      query(`
-        SELECT s.name, js.is_required 
-        FROM public.job_skills js
-        JOIN public.skills s ON js.skill_id = s.id
-        WHERE js.job_id = $1
-      `, [jobId])
-    ]);
+    let job = null;
+    let educationReqs = [];
+    let requiredSkills = [];
 
-    if (jobRes.rows.length === 0) {
-      return res.status(404).json({ error: 'Job not found.' });
+    if (jobId && jobId.startsWith('ext-')) {
+      const extJob = await externalFeedService.getExternalJobById(jobId);
+      if (!extJob) {
+        return res.status(404).json({ error: 'Job not found.' });
+      }
+      job = {
+        ...extJob,
+        job_type: extJob.type,
+        work_mode: extJob.workplace,
+        experience_required: extJob.experience
+      };
+      requiredSkills = (extJob.skills || '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(name => ({ name, is_required: false }));
+    } else {
+      if (!UUID_REGEX.test(jobId)) {
+        return res.status(404).json({ error: 'Job not found.' });
+      }
+
+      // Load Job with Requirements
+      const [jobRes, eduReqRes, skillReqRes] = await Promise.all([
+        query(`SELECT * FROM public.jobs WHERE id = $1`, [jobId]),
+        query(`SELECT * FROM public.job_education_requirements WHERE job_id = $1`, [jobId]),
+        query(`
+          SELECT s.name, js.is_required 
+          FROM public.job_skills js
+          JOIN public.skills s ON js.skill_id = s.id
+          WHERE js.job_id = $1
+        `, [jobId])
+      ]);
+
+      if (jobRes.rows.length === 0) {
+        return res.status(404).json({ error: 'Job not found.' });
+      }
+      job = jobRes.rows[0];
+      educationReqs = eduReqRes.rows;
+      requiredSkills = skillReqRes.rows;
     }
 
     // Load Candidate Data
@@ -1276,9 +1371,9 @@ app.get('/api/jobs/:id/match', requireAuth, async (req, res) => {
     };
 
     const match = calculateJobMatch({
-      job: jobRes.rows[0],
-      educationReqs: eduReqRes.rows,
-      requiredSkills: skillReqRes.rows,
+      job,
+      educationReqs,
+      requiredSkills,
       candidate
     });
 
@@ -1294,6 +1389,12 @@ app.post('/api/jobs/:id/apply', requireAuth, async (req, res) => {
   const jobId = req.params.id;
   const candidateId = req.user.id;
   const { coverLetter } = req.body;
+
+  if (!UUID_REGEX.test(jobId)) {
+    return res.status(400).json({
+      error: 'External partner jobs accept applications directly on their official career website.'
+    });
+  }
 
   try {
     // 1. Check duplicate application (Database Unique Constraint Protection)
@@ -2380,8 +2481,17 @@ app.get('/api/team', async (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// SERVE STATIC CLIENT IN PRODUCTION
+// HEALTH CHECK & STATIC CLIENT IN PRODUCTION
 // -----------------------------------------------------------------------------
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    status: 'healthy',
+    service: 'placio-hire',
+    timestamp: new Date().toISOString()
+  });
+});
+
 const clientDist = path.join(__dirname, '../client/dist');
 app.use(express.static(clientDist));
 app.get('*', (req, res, next) => {
@@ -2392,8 +2502,8 @@ app.get('*', (req, res, next) => {
 });
 
 if (process.env.NODE_ENV !== 'test') {
-  app.listen(PORT, () => {
-    console.log(`Hire-Placio Production Supabase Backend active on http://localhost:${PORT}`);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Hire-Placio Production Backend active on http://0.0.0.0:${PORT}`);
   });
 }
 

@@ -1,8 +1,10 @@
 FROM node:20-alpine
 WORKDIR /app
 COPY package*.json ./
-RUN npm install
+COPY client/package*.json ./client/
+RUN npm install --omit=dev && npm --prefix client install
 COPY . .
-RUN npm --prefix client install && npm --prefix client run build
+RUN npm run build
+ENV NODE_ENV=production
 EXPOSE 8080
-CMD ["node","server/index.js"]
+CMD ["node", "server/index.js"]
