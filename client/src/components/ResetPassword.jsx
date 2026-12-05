@@ -12,6 +12,7 @@ export default function ResetPassword() {
 
   const [sessionChecking, setSessionChecking] = useState(true);
   const [hasValidSession, setHasValidSession] = useState(false);
+  const [recoveryToken, setRecoveryToken] = useState('');
   const [userEmail, setUserEmail] = useState('');
 
   const [loading, setLoading] = useState(false);
@@ -25,31 +26,52 @@ export default function ResetPassword() {
   useEffect(() => {
     let mounted = true;
 
-    // Listen for auth state changes (e.g. PASSWORD_RECOVERY event)
     const { data: authListener } = supabase?.auth.onAuthStateChange(async (event, session) => {
       if (!mounted) return;
-      if (event === 'PASSWORD_RECOVERY' || session) {
+      if (event === 'PASSWORD_RECOVERY') {
         setHasValidSession(true);
         setUserEmail(session?.user?.email || '');
         setSessionChecking(false);
       }
     }) || { data: { subscription: null } };
 
-    // Also check initial session and URL hash/params
     async function checkSession() {
+      if (mounted) {
+        setSessionChecking(true);
+        setError('');
+      }
       try {
         const session = await authService.getRecoverySession();
         if (!mounted) return;
 
-        // Check if there is an active session or recovery token in hash/query
+        if (session?.token) {
+          try {
+            const verification = await authService.verifyResetToken(session.token);
+            if (!mounted) return;
+            if (verification?.valid) {
+              setRecoveryToken(session.token);
+              setUserEmail(verification.email || '');
+              setHasValidSession(true);
+            } else {
+              setHasValidSession(false);
+            }
+          } catch (verifyErr) {
+            if (!mounted) return;
+            setHasValidSession(false);
+            setError(verifyErr.message || 'Invalid, already used, or expired password recovery token.');
+          }
+          return;
+        }
+
         const hash = window.location.hash || '';
         const search = window.location.search || '';
-        const isRecoveryTokenPresent =
+        const isSupabaseRecovery =
           hash.includes('access_token') ||
           hash.includes('type=recovery') ||
           search.includes('code=');
 
-        if (session || isRecoveryTokenPresent) {
+        if (session && isSupabaseRecovery) {
+          setRecoveryToken('');
           setHasValidSession(true);
           setUserEmail(session?.user?.email || '');
         } else {
@@ -63,10 +85,20 @@ export default function ResetPassword() {
     }
 
     checkSession();
+    window.addEventListener('hashchange', checkSession);
 
     return () => {
       mounted = false;
+      window.removeEventListener('hashchange', checkSession);
       if (authListener?.subscription) authListener.subscription.unsubscribe();
+    };
+  }, []);
+
+  const redirectTimerRef = React.useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
     };
   }, []);
 
@@ -74,7 +106,6 @@ export default function ResetPassword() {
     e.preventDefault();
     setError('');
 
-    // Pre-flight validation
     if (!validation.isValid) {
       setError('Password does not meet the minimum security requirements (at least 12 characters with mixed cases, numbers, and symbols).');
       return;
@@ -87,18 +118,14 @@ export default function ResetPassword() {
 
     try {
       setLoading(true);
-      await authService.updatePassword(password);
+      await authService.updatePassword(password, recoveryToken);
+      await authService.logout().catch(() => {});
       setSuccess(true);
       setPassword('');
       setConfirmPassword('');
 
-      // Sign out recovery session to require clean login with new credentials
-      setTimeout(async () => {
-        try {
-          await authService.logout();
-        } catch (e) {
-          // ignore
-        }
+      // Redirect to login after 3s unless user clicks Proceed now
+      redirectTimerRef.current = setTimeout(() => {
         window.location.hash = '#/login';
       }, 3000);
     } catch (err) {

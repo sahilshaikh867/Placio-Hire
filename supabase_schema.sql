@@ -1,22 +1,72 @@
 -- ==============================================================================
--- TECHHIRE / HIRE-PLACIO PRODUCTION SUPABASE DATABASE SCHEMA
--- Complies fully with specifications 5.1 through 23
+-- NEXO-HIRE / PLACIOBRIDGE PRODUCTION POSTGRESQL DATABASE SCHEMA
+-- Compatible with standalone PostgreSQL (13-19+) and Supabase PostgreSQL
 -- ==============================================================================
 
 -- 1. Enable Required Extensions
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
--- 2. Helper Functions
+-- 1b. Compatibility schemas & auth stubs for standalone PostgreSQL deployments
+DO $$
+BEGIN
+    IF to_regclass('auth.users') IS NULL THEN
+        CREATE SCHEMA IF NOT EXISTS auth;
+        CREATE TABLE IF NOT EXISTS auth.users (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            email TEXT UNIQUE,
+            encrypted_password TEXT,
+            raw_user_meta_data JSONB DEFAULT '{}'::jsonb,
+            email_confirmed_at TIMESTAMPTZ DEFAULT now(),
+            created_at TIMESTAMPTZ DEFAULT now(),
+            updated_at TIMESTAMPTZ DEFAULT now()
+        );
+        CREATE OR REPLACE FUNCTION auth.uid()
+        RETURNS UUID AS $fn$
+            SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+        $fn$ LANGUAGE sql STABLE;
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF to_regclass('storage.buckets') IS NULL THEN
+        CREATE SCHEMA IF NOT EXISTS storage;
+        CREATE TABLE IF NOT EXISTS storage.buckets (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            public BOOLEAN DEFAULT false,
+            file_size_limit BIGINT,
+            allowed_mime_types TEXT[]
+        );
+        CREATE TABLE IF NOT EXISTS storage.objects (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            bucket_id TEXT,
+            name TEXT,
+            owner UUID,
+            created_at TIMESTAMPTZ DEFAULT now()
+        );
+        CREATE OR REPLACE FUNCTION storage.foldername(name TEXT)
+        RETURNS TEXT[] AS $fn$
+            SELECT string_to_array(name, '/');
+        $fn$ LANGUAGE sql IMMUTABLE;
+    END IF;
+END $$;
+
+-- 2. Helper Functions (search_path hardened for SECURITY DEFINER safety)
 CREATE OR REPLACE FUNCTION public.is_admin(uid UUID)
-RETURNS BOOLEAN AS $$
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
 BEGIN
     RETURN EXISTS (
         SELECT 1 FROM public.admin_users
         WHERE user_id = uid AND is_active = TRUE
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 -- 3. PROFILES TABLE (Candidate profile)
 CREATE TABLE IF NOT EXISTS public.profiles (
@@ -173,7 +223,10 @@ CREATE TABLE IF NOT EXISTS public.admin_users (
 
 -- Trigger to enforce maximum 3 active admins
 CREATE OR REPLACE FUNCTION public.check_max_three_admins()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
 BEGIN
     IF NEW.is_active = TRUE THEN
         IF (SELECT COUNT(*) FROM public.admin_users WHERE is_active = TRUE AND email != NEW.email AND id != COALESCE(NEW.id, '00000000-0000-0000-0000-000000000000'::uuid)) >= 3 THEN
@@ -182,7 +235,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DROP TRIGGER IF EXISTS trg_enforce_max_three_admins ON public.admin_users;
 CREATE TRIGGER trg_enforce_max_three_admins
@@ -222,6 +275,7 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON public.jobs(status);
 CREATE INDEX IF NOT EXISTS idx_jobs_location ON public.jobs(location);
 CREATE INDEX IF NOT EXISTS idx_jobs_work_mode ON public.jobs(work_mode);
 CREATE INDEX IF NOT EXISTS idx_jobs_job_type ON public.jobs(job_type);
+CREATE INDEX IF NOT EXISTS idx_jobs_created_by ON public.jobs(created_by);
 
 -- 12. JOB SKILLS
 CREATE TABLE IF NOT EXISTS public.job_skills (
@@ -284,6 +338,7 @@ CREATE TABLE IF NOT EXISTS public.application_status_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_app_status_history ON public.application_status_history(application_id);
+CREATE INDEX IF NOT EXISTS idx_app_status_changed_by ON public.application_status_history(changed_by);
 
 -- 16. NOTIFICATIONS TABLE
 CREATE TABLE IF NOT EXISTS public.notifications (
@@ -299,6 +354,8 @@ CREATE TABLE IF NOT EXISTS public.notifications (
 );
 
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON public.notifications(user_id, is_read);
+CREATE INDEX IF NOT EXISTS idx_notifications_job ON public.notifications(related_job_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_app ON public.notifications(related_application_id);
 
 -- 17. AUDIT LOGS TABLE
 CREATE TABLE IF NOT EXISTS public.audit_logs (
@@ -313,6 +370,7 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON public.audit_logs(action, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_admin ON public.audit_logs(admin_user_id);
 
 -- 18. CONTACT MESSAGES TABLE
 CREATE TABLE IF NOT EXISTS public.contact_messages (
@@ -332,12 +390,15 @@ CREATE INDEX IF NOT EXISTS idx_contact_messages_created ON public.contact_messag
 
 -- 19. AUTOMATIC UPDATED_AT TRIGGER
 CREATE OR REPLACE FUNCTION public.set_updated_at()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
 BEGIN
     NEW.updated_at = now();
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DO $$ 
 DECLARE
@@ -588,14 +649,18 @@ CREATE POLICY "Admins can update company logos" ON storage.objects
     );
 
 -- 22. DEFAULT SEED DATA
--- Default Authorized Admins (Max 3)
-INSERT INTO public.admin_users (email, name, is_active)
-VALUES 
-    ('sahilshaikhcse@gmail.com', 'Sahil Shaikh', true),
-    ('admin@placiobridge.com', 'System Admin', true),
-    ('ceo@placiobridge.com', 'Executive Office', true)
-ON CONFLICT (email) DO UPDATE 
-SET name = EXCLUDED.name, is_active = EXCLUDED.is_active;
+-- Default Authorized Admins (Max 3) — insert only if table is unseeded
+DO $$
+BEGIN
+    IF (SELECT COUNT(*) FROM public.admin_users) = 0 THEN
+        INSERT INTO public.admin_users (email, name, is_active)
+        VALUES 
+            ('sahilshaikhcse@gmail.com', 'Sahil Shaikh', true),
+            ('admin@placiobridge.com', 'System Admin', true),
+            ('ceo@placiobridge.com', 'Executive Office', true)
+        ON CONFLICT (email) DO NOTHING;
+    END IF;
+END $$;
 
 -- Default Common Skills
 INSERT INTO public.skills (name, category)
@@ -751,15 +816,21 @@ CREATE TABLE IF NOT EXISTS public.admin_activity_logs (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- 9. PERFORMANCE INDEXES
+-- 9. PERFORMANCE & FOREIGN KEY INDEXES
 CREATE INDEX IF NOT EXISTS idx_companies_name ON public.companies(name);
 CREATE INDEX IF NOT EXISTS idx_jobs_company_id ON public.jobs(company_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_is_expired ON public.jobs(is_expired);
 CREATE INDEX IF NOT EXISTS idx_jobs_application_deadline ON public.jobs(application_deadline);
 CREATE INDEX IF NOT EXISTS idx_student_profiles_user ON public.student_profiles(user_id);
 CREATE INDEX IF NOT EXISTS idx_student_profiles_degree ON public.student_profiles(degree);
+CREATE INDEX IF NOT EXISTS idx_teacher_profiles_user ON public.teacher_profiles(user_id);
+CREATE INDEX IF NOT EXISTS idx_recruiter_profiles_company ON public.recruiter_profiles(company_id);
 CREATE INDEX IF NOT EXISTS idx_recruiter_views_candidate ON public.recruiter_profile_views(candidate_id);
+CREATE INDEX IF NOT EXISTS idx_recruiter_views_recruiter ON public.recruiter_profile_views(recruiter_id);
+CREATE INDEX IF NOT EXISTS idx_recruiter_views_job ON public.recruiter_profile_views(job_id);
 CREATE INDEX IF NOT EXISTS idx_saved_jobs_user ON public.saved_jobs(user_id);
+CREATE INDEX IF NOT EXISTS idx_saved_jobs_job ON public.saved_jobs(job_id);
+CREATE INDEX IF NOT EXISTS idx_admin_activity_admin ON public.admin_activity_logs(admin_id);
 CREATE INDEX IF NOT EXISTS idx_admin_activity_created ON public.admin_activity_logs(created_at DESC);
 
 -- 10. ROW LEVEL SECURITY (RLS) POLICIES
@@ -781,62 +852,76 @@ CREATE POLICY "Admins can manage companies" ON public.companies
     FOR ALL USING (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
--- Student Profiles: Owner manage, Recruiters & Admins read if visibility permits
+-- Student Profiles: Owner manage, Verified Recruiters & Admins read (no anonymous scraping)
 DROP POLICY IF EXISTS "Students can manage own profile" ON public.student_profiles;
 CREATE POLICY "Students can manage own profile" ON public.student_profiles
-    FOR ALL USING (auth.uid() = user_id);
+    FOR ALL USING ((select auth.uid()) = user_id);
 
 DROP POLICY IF EXISTS "Recruiters and admins can view candidate profiles" ON public.student_profiles;
 CREATE POLICY "Recruiters and admins can view candidate profiles" ON public.student_profiles
     FOR SELECT USING (
-        profile_visibility = 'public'
-        OR auth.uid() = user_id
+        (profile_visibility = 'public' AND (select auth.uid()) IS NOT NULL)
+        OR (select auth.uid()) = user_id
         OR EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
         OR EXISTS (
             SELECT 1 FROM public.recruiter_profiles
-            WHERE recruiter_profiles.user_id = auth.uid() AND recruiter_profiles.verification_status = 'approved'
+            WHERE recruiter_profiles.user_id = (select auth.uid()) AND recruiter_profiles.verification_status = 'approved'
+        )
+    );
+
+-- Teacher Profiles: Owner manage, Admins manage all
+DROP POLICY IF EXISTS "Teachers manage own profile" ON public.teacher_profiles;
+CREATE POLICY "Teachers manage own profile" ON public.teacher_profiles
+    FOR ALL USING ((select auth.uid()) = user_id);
+
+DROP POLICY IF EXISTS "Admins manage teacher profiles" ON public.teacher_profiles;
+CREATE POLICY "Admins manage teacher profiles" ON public.teacher_profiles
+    FOR ALL USING (
+        EXISTS (
+            SELECT 1 FROM public.admin_users
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
 -- Recruiter Profiles: Own manage, Admins manage all
 DROP POLICY IF EXISTS "Recruiters manage own profile" ON public.recruiter_profiles;
 CREATE POLICY "Recruiters manage own profile" ON public.recruiter_profiles
-    FOR ALL USING (auth.uid() = user_id);
+    FOR ALL USING ((select auth.uid()) = user_id);
 
 DROP POLICY IF EXISTS "Admins view all recruiters" ON public.recruiter_profiles;
 CREATE POLICY "Admins view all recruiters" ON public.recruiter_profiles
     FOR SELECT USING (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
 -- Saved Jobs: Owner only
 DROP POLICY IF EXISTS "Users can manage saved jobs" ON public.saved_jobs;
 CREATE POLICY "Users can manage saved jobs" ON public.saved_jobs
-    FOR ALL USING (auth.uid() = user_id);
+    FOR ALL USING ((select auth.uid()) = user_id);
 
 -- Recruiter Profile Views: Recruiters can insert, candidates can see who viewed them, admins can view all
 DROP POLICY IF EXISTS "Recruiters log views" ON public.recruiter_profile_views;
 CREATE POLICY "Recruiters log views" ON public.recruiter_profile_views
-    FOR INSERT WITH CHECK (auth.uid() = recruiter_id);
+    FOR INSERT WITH CHECK ((select auth.uid()) = recruiter_id);
 
 DROP POLICY IF EXISTS "Candidates and Admins view audit of profile views" ON public.recruiter_profile_views;
 CREATE POLICY "Candidates and Admins view audit of profile views" ON public.recruiter_profile_views
     FOR SELECT USING (
-        auth.uid() = candidate_id
-        OR auth.uid() = recruiter_id
+        (select auth.uid()) = candidate_id
+        OR (select auth.uid()) = recruiter_id
         OR EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
@@ -846,7 +931,7 @@ CREATE POLICY "Admins read activity logs" ON public.admin_activity_logs
     FOR SELECT USING (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
@@ -855,13 +940,17 @@ CREATE POLICY "Admins insert activity logs" ON public.admin_activity_logs
     FOR INSERT WITH CHECK (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
 -- 11. AUTOMATED EXPIRED JOBS TRIGGER FUNCTION
 CREATE OR REPLACE FUNCTION public.check_and_mark_expired_jobs()
-RETURNS void AS $$
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
 BEGIN
     UPDATE public.jobs
     SET is_expired = true, status = 'expired', updated_at = now()
@@ -869,5 +958,136 @@ BEGIN
       AND application_deadline < CURRENT_DATE
       AND status NOT IN ('expired', 'closed');
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
+
+-- 12. AUTH USER PROVISIONING TRIGGER
+CREATE OR REPLACE FUNCTION public.handle_new_user()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  INSERT INTO public.profiles (user_id, email, full_name, profile_completion)
+  VALUES (
+    NEW.id,
+    NEW.email,
+    COALESCE(NEW.raw_user_meta_data->>'full_name', NEW.raw_user_meta_data->>'name', split_part(NEW.email, '@', 1)),
+    20
+  )
+  ON CONFLICT (user_id) DO UPDATE
+  SET email = EXCLUDED.email;
+
+  UPDATE public.admin_users
+  SET user_id = NEW.id
+  WHERE email = NEW.email;
+
+  RETURN NEW;
+END;
+$$;
+
+DO $$
+BEGIN
+  IF to_regclass('auth.users') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;
+    CREATE TRIGGER on_auth_user_created
+      AFTER INSERT ON auth.users
+      FOR EACH ROW
+      EXECUTE FUNCTION public.handle_new_user();
+  END IF;
+END $$;
+
+REVOKE ALL ON FUNCTION public.check_and_mark_expired_jobs() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.handle_new_user() FROM PUBLIC;
+
+-- ============================================================================
+-- Migration 04: Pure PostgreSQL Auth, Password Reset, File Vault & Hardening
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS public.schema_migrations (
+    version TEXT PRIMARY KEY,
+    checksum TEXT,
+    applied_at TIMESTAMPTZ DEFAULT now()
+);
+
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS resume_path TEXT;
+
+CREATE TABLE IF NOT EXISTS public.user_credentials (
+    user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    failed_login_attempts INT NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ,
+    password_updated_at TIMESTAMPTZ DEFAULT now(),
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+ALTER TABLE public.user_credentials ADD COLUMN IF NOT EXISTS failed_login_attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE public.user_credentials ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
+ALTER TABLE public.user_credentials ADD COLUMN IF NOT EXISTS password_updated_at TIMESTAMPTZ DEFAULT now();
+CREATE INDEX IF NOT EXISTS idx_user_credentials_email ON public.user_credentials(email);
+
+CREATE TABLE IF NOT EXISTS public.otp_verifications (
+    email TEXT PRIMARY KEY,
+    otp_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'candidate',
+    attempts INT NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+ALTER TABLE public.otp_verifications ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_otp_verifications_expires ON public.otp_verifications(expires_at);
+
+CREATE TABLE IF NOT EXISTS public.password_resets (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_password_resets_user ON public.password_resets(user_id);
+CREATE INDEX IF NOT EXISTS idx_password_resets_email ON public.password_resets(email);
+CREATE INDEX IF NOT EXISTS idx_password_resets_expires ON public.password_resets(expires_at);
+
+CREATE TABLE IF NOT EXISTS public.stored_files (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    bucket TEXT NOT NULL CHECK (bucket IN ('profile-photos', 'resumes')),
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    byte_size INT NOT NULL CHECK (byte_size > 0 AND byte_size <= 10485760),
+    content BYTEA NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT now(),
+    updated_at TIMESTAMPTZ DEFAULT now(),
+    UNIQUE(user_id, bucket)
+);
+
+CREATE INDEX IF NOT EXISTS idx_stored_files_user_bucket ON public.stored_files(user_id, bucket);
+
+DROP TRIGGER IF EXISTS trg_set_updated_at ON public.user_credentials;
+CREATE TRIGGER trg_set_updated_at
+    BEFORE UPDATE ON public.user_credentials
+    FOR EACH ROW
+    EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_set_updated_at ON public.stored_files;
+CREATE TRIGGER trg_set_updated_at
+    BEFORE UPDATE ON public.stored_files
+    FOR EACH ROW
+    EXECUTE FUNCTION public.set_updated_at();
+
+ALTER TABLE public.schema_migrations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_credentials ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.otp_verifications ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.password_resets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.stored_files ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users can manage own stored files" ON public.stored_files;
+CREATE POLICY "Users can manage own stored files" ON public.stored_files
+    FOR ALL USING ((select auth.uid()) = user_id OR public.is_admin((select auth.uid())));
 

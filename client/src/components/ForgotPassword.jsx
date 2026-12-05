@@ -9,6 +9,8 @@ export default function ForgotPassword() {
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState('');
   const [cooldown, setCooldown] = useState(0);
+  const [devResetUrl, setDevResetUrl] = useState('');
+  const [devDeliveryNote, setDevDeliveryNote] = useState('');
 
   // Cooldown countdown timer
   useEffect(() => {
@@ -22,6 +24,8 @@ export default function ForgotPassword() {
   const handleSubmit = async (e) => {
     if (e) e.preventDefault();
     setError('');
+    setDevResetUrl('');
+    setDevDeliveryNote('');
 
     if (!email.trim()) {
       setError('Please enter your registered email address.');
@@ -40,7 +44,9 @@ export default function ForgotPassword() {
 
     try {
       setLoading(true);
-      await authService.requestPasswordReset(email);
+      const res = await authService.requestPasswordReset(email);
+      setDevResetUrl(res?.devResetUrl || '');
+      setDevDeliveryNote(res?.devDeliveryNote || '');
       setSubmitted(true);
       setCooldown(60); // 60s cooldown
     } catch (err) {
@@ -96,9 +102,23 @@ export default function ForgotPassword() {
               <ol style={{ margin: '6px 0 0 16px', padding: 0 }}>
                 <li>Click the verification link in the email.</li>
                 <li>You will be redirected to choose a new password.</li>
-                <li>Links expire after a short time for your security.</li>
+                <li>Links expire after 30 minutes for your security.</li>
               </ol>
             </div>
+
+            {devResetUrl && (
+              <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 12, padding: 14, marginBottom: 20, textAlign: 'left' }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#9a3412', marginBottom: 6 }}>
+                  DEVELOPMENT RECOVERY LINK
+                </div>
+                <p style={{ margin: '0 0 12px', fontSize: 12, color: '#7c2d12', lineHeight: 1.5 }}>
+                  {devDeliveryNote || 'Direct link generated for local development testing.'}
+                </p>
+                <a href={devResetUrl} className="btn small full" style={{ textDecoration: 'none', marginTop: 0 }}>
+                  Open Password Reset Page
+                </a>
+              </div>
+            )}
 
             {cooldown > 0 ? (
               <div style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 14 }}>

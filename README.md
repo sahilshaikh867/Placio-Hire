@@ -25,34 +25,36 @@ A modern full-stack career and campus recruitment portal designed for students a
   - `#/contact`: Interactive inquiry form with live Pune headquarters address, phone, and direct email.
   - Global 4-column footer with quick links and company credentials.
 - **Admin Control Center**: Job posting CRUD, applicant pipeline review with status updates, and live platform statistics.
-- **Database & Storage**: SQLite (`techhire.db`) with WAL mode, easy migration path to PostgreSQL.
+- **Database & Storage**: Native **PostgreSQL** (`database/migrations/01..04` + `npm run migrate`), bcrypt + JWT auth, and PostgreSQL file vault (`public.stored_files`) with private HMAC-signed resume downloads.
 
 ---
 
 ## Quick Start
 
-### 1. Install & Build
+### 1. Configure PostgreSQL & Environment
+Copy `.env.example` to `.env` and set `DATABASE_URL` (e.g. `postgresql://postgres:<password>@localhost:5432/nexohire`) and a strong random `JWT_SECRET`.
+
+### 2. Install, Migrate & Build
 ```bash
 npm install
+npm run migrate
 npm run build
 ```
 
-### 2. Start Application
+### 3. Start Application
 ```bash
 npm start
 ```
 Open **`http://localhost:8080`** in your browser.
 
-### 3. Development Mode
-To run with live reload:
+### 4. Development & Security Testing
 ```bash
 npm run dev
+npm run test:security
 ```
 Open **`http://localhost:5173`** (Vite proxies API calls to port 8080).
 
 ---
 
-## Default Admin Credentials
-Configured in `.env`:
-- **Email**: `admin@techhire.local`
-- **Password**: `ChangeMe123!`
+## Administrator Access
+Authorized administrator emails (maximum 3 active admins enforced by database trigger) are configured in `ADMIN_EMAILS` / `public.admin_users` (`sahilshaikhcse@gmail.com`, `admin@placiobridge.com`, `ceo@placiobridge.com`) and authenticate via single-use email OTP.

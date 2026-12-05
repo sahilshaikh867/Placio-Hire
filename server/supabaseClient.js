@@ -14,14 +14,21 @@ export const isSupabaseConfigured = () => {
   );
 };
 
-// Admin client with elevated privileges for server-side operations
-export const supabase = isSupabaseConfigured() && secretKey
+export const hasSupabaseAdmin = () => Boolean(isSupabaseConfigured() && secretKey);
+
+// Privileged admin client (only initialized when a service_role/secret key is configured)
+export const supabaseAdmin = hasSupabaseAdmin()
   ? createClient(supabaseUrl, secretKey, {
       auth: {
         autoRefreshToken: false,
         persistSession: false
       }
     })
+  : null;
+
+// Standard client (admin-capable when secretKey exists, otherwise anon-scoped public client)
+export const supabase = supabaseAdmin
+  ? supabaseAdmin
   : isSupabaseConfigured() && publishableKey
   ? createClient(supabaseUrl, publishableKey)
   : null;

@@ -126,15 +126,21 @@ CREATE TABLE IF NOT EXISTS public.admin_activity_logs (
     created_at TIMESTAMPTZ DEFAULT now()
 );
 
--- 9. PERFORMANCE INDEXES
+-- 9. PERFORMANCE & FOREIGN KEY INDEXES
 CREATE INDEX IF NOT EXISTS idx_companies_name ON public.companies(name);
 CREATE INDEX IF NOT EXISTS idx_jobs_company_id ON public.jobs(company_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_is_expired ON public.jobs(is_expired);
 CREATE INDEX IF NOT EXISTS idx_jobs_application_deadline ON public.jobs(application_deadline);
 CREATE INDEX IF NOT EXISTS idx_student_profiles_user ON public.student_profiles(user_id);
 CREATE INDEX IF NOT EXISTS idx_student_profiles_degree ON public.student_profiles(degree);
+CREATE INDEX IF NOT EXISTS idx_teacher_profiles_user ON public.teacher_profiles(user_id);
+CREATE INDEX IF NOT EXISTS idx_recruiter_profiles_company ON public.recruiter_profiles(company_id);
 CREATE INDEX IF NOT EXISTS idx_recruiter_views_candidate ON public.recruiter_profile_views(candidate_id);
+CREATE INDEX IF NOT EXISTS idx_recruiter_views_recruiter ON public.recruiter_profile_views(recruiter_id);
+CREATE INDEX IF NOT EXISTS idx_recruiter_views_job ON public.recruiter_profile_views(job_id);
 CREATE INDEX IF NOT EXISTS idx_saved_jobs_user ON public.saved_jobs(user_id);
+CREATE INDEX IF NOT EXISTS idx_saved_jobs_job ON public.saved_jobs(job_id);
+CREATE INDEX IF NOT EXISTS idx_admin_activity_admin ON public.admin_activity_logs(admin_id);
 CREATE INDEX IF NOT EXISTS idx_admin_activity_created ON public.admin_activity_logs(created_at DESC);
 
 -- 10. ROW LEVEL SECURITY (RLS) POLICIES
@@ -156,62 +162,76 @@ CREATE POLICY "Admins can manage companies" ON public.companies
     FOR ALL USING (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
--- Student Profiles: Owner manage, Recruiters & Admins read if visibility permits
+-- Student Profiles: Owner manage, Verified Recruiters & Admins read (no anonymous scraping)
 DROP POLICY IF EXISTS "Students can manage own profile" ON public.student_profiles;
 CREATE POLICY "Students can manage own profile" ON public.student_profiles
-    FOR ALL USING (auth.uid() = user_id);
+    FOR ALL USING ((select auth.uid()) = user_id);
 
 DROP POLICY IF EXISTS "Recruiters and admins can view candidate profiles" ON public.student_profiles;
 CREATE POLICY "Recruiters and admins can view candidate profiles" ON public.student_profiles
     FOR SELECT USING (
-        profile_visibility = 'public'
-        OR auth.uid() = user_id
+        (profile_visibility = 'public' AND (select auth.uid()) IS NOT NULL)
+        OR (select auth.uid()) = user_id
         OR EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
         OR EXISTS (
             SELECT 1 FROM public.recruiter_profiles
-            WHERE recruiter_profiles.user_id = auth.uid() AND recruiter_profiles.verification_status = 'approved'
+            WHERE recruiter_profiles.user_id = (select auth.uid()) AND recruiter_profiles.verification_status = 'approved'
+        )
+    );
+
+-- Teacher Profiles: Owner manage, Admins manage all
+DROP POLICY IF EXISTS "Teachers manage own profile" ON public.teacher_profiles;
+CREATE POLICY "Teachers manage own profile" ON public.teacher_profiles
+    FOR ALL USING ((select auth.uid()) = user_id);
+
+DROP POLICY IF EXISTS "Admins manage teacher profiles" ON public.teacher_profiles;
+CREATE POLICY "Admins manage teacher profiles" ON public.teacher_profiles
+    FOR ALL USING (
+        EXISTS (
+            SELECT 1 FROM public.admin_users
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
 -- Recruiter Profiles: Own manage, Admins manage all
 DROP POLICY IF EXISTS "Recruiters manage own profile" ON public.recruiter_profiles;
 CREATE POLICY "Recruiters manage own profile" ON public.recruiter_profiles
-    FOR ALL USING (auth.uid() = user_id);
+    FOR ALL USING ((select auth.uid()) = user_id);
 
 DROP POLICY IF EXISTS "Admins view all recruiters" ON public.recruiter_profiles;
 CREATE POLICY "Admins view all recruiters" ON public.recruiter_profiles
     FOR SELECT USING (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
 -- Saved Jobs: Owner only
 DROP POLICY IF EXISTS "Users can manage saved jobs" ON public.saved_jobs;
 CREATE POLICY "Users can manage saved jobs" ON public.saved_jobs
-    FOR ALL USING (auth.uid() = user_id);
+    FOR ALL USING ((select auth.uid()) = user_id);
 
 -- Recruiter Profile Views: Recruiters can insert, candidates can see who viewed them, admins can view all
 DROP POLICY IF EXISTS "Recruiters log views" ON public.recruiter_profile_views;
 CREATE POLICY "Recruiters log views" ON public.recruiter_profile_views
-    FOR INSERT WITH CHECK (auth.uid() = recruiter_id);
+    FOR INSERT WITH CHECK ((select auth.uid()) = recruiter_id);
 
 DROP POLICY IF EXISTS "Candidates and Admins view audit of profile views" ON public.recruiter_profile_views;
 CREATE POLICY "Candidates and Admins view audit of profile views" ON public.recruiter_profile_views
     FOR SELECT USING (
-        auth.uid() = candidate_id
-        OR auth.uid() = recruiter_id
+        (select auth.uid()) = candidate_id
+        OR (select auth.uid()) = recruiter_id
         OR EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
@@ -221,7 +241,7 @@ CREATE POLICY "Admins read activity logs" ON public.admin_activity_logs
     FOR SELECT USING (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
@@ -230,13 +250,17 @@ CREATE POLICY "Admins insert activity logs" ON public.admin_activity_logs
     FOR INSERT WITH CHECK (
         EXISTS (
             SELECT 1 FROM public.admin_users
-            WHERE admin_users.user_id = auth.uid() AND admin_users.is_active = true
+            WHERE admin_users.user_id = (select auth.uid()) AND admin_users.is_active = true
         )
     );
 
 -- 11. AUTOMATED EXPIRED JOBS TRIGGER FUNCTION
 CREATE OR REPLACE FUNCTION public.check_and_mark_expired_jobs()
-RETURNS void AS $$
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
 BEGIN
     UPDATE public.jobs
     SET is_expired = true, status = 'expired', updated_at = now()
@@ -244,4 +268,6 @@ BEGIN
       AND application_deadline < CURRENT_DATE
       AND status NOT IN ('expired', 'closed');
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
+
+REVOKE ALL ON FUNCTION public.check_and_mark_expired_jobs() FROM PUBLIC;

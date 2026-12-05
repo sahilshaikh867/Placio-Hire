@@ -40,7 +40,7 @@ services:
       - key: RESEND_API_KEY
         sync: false
       - key: EMAIL_FROM
-        value: Placio-Hire Security <onboarding@resend.dev>
+        value: Nexo-Hire Security <onboarding@resend.dev>
       - key: ADMIN_EMAILS
         value: sahilshaikhcse@gmail.com,admin@placiobridge.com,ceo@placiobridge.com
       - key: JOOBLE_API_KEY

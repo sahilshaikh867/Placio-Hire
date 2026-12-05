@@ -27,6 +27,7 @@ import {
 import './styles.css';
 import { authService } from './services/authService';
 import { jobService } from './services/jobService';
+import { validatePassword, validateEmail } from './utils/passwordValidator';
 import ContactSection from './components/ContactSection';
 import CandidateWizard from './components/CandidateWizard';
 import CandidateDashboard from './components/CandidateDashboard';
@@ -869,9 +870,27 @@ function Auth({ register, onAuth }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const pendingJobRedirect = sessionStorage.getItem('nexo_post_auth_redirect');
+  const pwdCheck = register ? validatePassword(f.password) : null;
+
+  useEffect(() => {
+    setError('');
+  }, [register]);
 
   const handleSubmit = async () => {
     setError('');
+    if (!validateEmail(f.email)) {
+      setError('Please enter a valid email address.');
+      return;
+    }
+    if (register && !f.name.trim()) {
+      setError('Please enter your full name.');
+      return;
+    }
+    if (register && !pwdCheck.isValid) {
+      setError(`Password must meet security rules: ${pwdCheck.errors[0] || '12+ characters with mixed case, number & symbol'}.`);
+      return;
+    }
+
     try {
       setLoading(true);
       let d;
@@ -885,7 +904,7 @@ function Auth({ register, onAuth }) {
       sessionStorage.removeItem('nexo_post_auth_redirect');
       if (d.user.role === 'admin') {
         location.hash = '#/admin';
-      } else if (savedRedirect && savedRedirect.startsWith('#/')) {
+      } else if (savedRedirect && savedRedirect.startsWith('#/') && !savedRedirect.startsWith('#//')) {
         location.hash = savedRedirect;
       } else {
         location.hash = '#/dashboard';
@@ -936,12 +955,20 @@ function Auth({ register, onAuth }) {
           onChange={(e) => setF({ ...f, email: e.target.value })}
         />
         <input
-          placeholder={register ? 'Password (min 6 characters) *' : 'Password *'}
+          placeholder={register ? 'Strong Password (12+ chars, A-Z, a-z, 0-9, !@#) *' : 'Password *'}
           type="password"
           value={f.password}
           onChange={(e) => setF({ ...f, password: e.target.value })}
           onKeyDown={(e) => e.key === 'Enter' && handleSubmit()}
         />
+        {register && f.password.length > 0 && (
+          <div style={{ margin: '6px 0 12px', fontSize: 11.5, color: pwdCheck.isValid ? '#15803d' : '#64748b' }}>
+            Password Strength: <b style={{ color: pwdCheck.strengthColor }}>{pwdCheck.strength}</b>
+            {!pwdCheck.isValid && pwdCheck.errors.length > 0 && (
+              <div style={{ marginTop: 2 }}>Missing: {pwdCheck.errors.join(', ')}</div>
+            )}
+          </div>
+        )}
         {!register && (
           <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 6, marginBottom: 14 }}>
             <a
@@ -1054,15 +1081,23 @@ function App() {
   }, []);
 
   useEffect(() => {
-    authService.getCurrentUser()
-      .then(setUser)
-      .catch(() => {
-        authService.logout();
-        setUser(null);
-      });
+    const syncAuth = () => {
+      authService.getCurrentUser()
+        .then(setUser)
+        .catch(() => {
+          authService.logout();
+          setUser(null);
+        });
+    };
+    const handleAuthCleared = () => {
+      if (!localStorage.getItem('token')) setUser(null);
+    };
+    syncAuth();
+    window.addEventListener('nexohire-auth-changed', handleAuthCleared);
+    return () => window.removeEventListener('nexohire-auth-changed', handleAuthCleared);
   }, []);
 
-  const path = route.replace('#/', '') || '';
+  const path = route.replace(/^#\/?/, '') || '';
 
   const renderContent = () => {
     if (path.startsWith('jobs/')) return <Job user={user} />;
@@ -1076,8 +1111,16 @@ function App() {
     if (path === 'about') return <About />;
     if (path === 'contact') return <Contact />;
     if (path === 'login' || path === 'register') return <Auth register={path === 'register'} onAuth={setUser} />;
-    if (path === 'forgot-password' || location.pathname.includes('forgot-password')) return <ForgotPassword />;
-    if (path === 'reset-password' || path.startsWith('reset-password') || location.pathname.includes('reset-password')) return <ResetPassword />;
+    if (path === 'forgot-password' || path.startsWith('forgot-password?') || location.pathname.includes('forgot-password')) return <ForgotPassword />;
+    if (
+      path === 'reset-password' ||
+      path.startsWith('reset-password') ||
+      location.pathname.includes('reset-password') ||
+      route.includes('type=recovery') ||
+      (route.includes('access_token=') && !path.startsWith('jobs'))
+    ) {
+      return <ResetPassword />;
+    }
     if (path === 'admin') return <AdminPortal currentUser={user} onAdminLoginSuccess={setUser} />;
     return <Hero />;
   };

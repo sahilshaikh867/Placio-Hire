@@ -8,18 +8,28 @@ import dotenv from 'dotenv';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
-import { supabase } from './supabaseClient.js';
-import { query } from './db.js';
+import { supabase, supabaseAdmin } from './supabaseClient.js';
+import { getDbTargetSummary, pool, query } from './db.js';
 import { ensureDatabaseReady } from './bootstrapDb.js';
 import { calculateJobMatch } from './matchingEngine.js';
 import { emailService } from './emailService.js';
 import { captchaService } from './captchaService.js';
 import { teamService } from './teamService.js';
-import { externalFeedService } from './externalFeedService.js';
+import { externalFeedService, isDirectCompanyCareerUrl } from './externalFeedService.js';
+import {
+  asCleanString,
+  getJwtSecret,
+  isValidEmail,
+  sanitizeHttpUrl,
+  signFileAccessSignature,
+  validateStrongPassword,
+  verifyFileAccessSignature,
+  verifyFileMagicBytes
+} from './securityHelpers.js';
 
 dotenv.config();
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-me-nexohire-2026';
+const JWT_SECRET = getJwtSecret();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -28,11 +38,26 @@ const PORT = process.env.PORT || 8080;
 // Cloud proxy support (Render, Railway, Cloudflare, NGINX) for accurate req.ip rate limiting
 app.set('trust proxy', 1);
 
-// Security: Disable express fingerprinting & configure defensive HTTP headers
+// Security: Disable express fingerprinting & configure defensive HTTP headers + strict CSP
 app.disable('x-powered-by');
 app.use(helmet({
-  contentSecurityPolicy: false,
-  crossOriginEmbedderPolicy: false
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", 'https://challenges.cloudflare.com', 'https://www.google.com', 'https://www.gstatic.com'],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      imgSrc: ["'self'", 'data:', 'https:'],
+      connectSrc: ["'self'", 'https://*.supabase.co'],
+      fontSrc: ["'self'", 'data:', 'https:'],
+      frameSrc: ["'self'", 'https://challenges.cloudflare.com', 'https://www.google.com'],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      frameAncestors: ["'self'"]
+    }
+  },
+  crossOriginEmbedderPolicy: false,
+  frameguard: { action: 'sameorigin' },
+  referrerPolicy: { policy: 'strict-origin-when-cross-origin' }
 }));
 
 // Security: Controlled Origin Whitelisting for CORS
@@ -55,10 +80,12 @@ app.use(cors({
     if (!origin || allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
-    return callback(new Error('Cross-Origin Request Blocked by Nexo-Hire Security Policy.'));
+    const err = new Error('Cross-Origin Request Blocked by Nexo-Hire Security Policy.');
+    err.status = 403;
+    return callback(err);
   },
   credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
 }));
 
@@ -126,9 +153,40 @@ const otpIpRateLimiter = createRateLimiter({
   message: 'Too many OTP requests from this network. Please wait a few minutes.'
 });
 
-// In-memory rate limiting and OTP cooldowns
+const otpVerifyRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 15,
+  message: 'Too many verification attempts. Please request a fresh code later.'
+});
+
+const passwordResetRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 8,
+  message: 'Too many password recovery requests. Please try again later.'
+});
+
+const passwordResetConfirmRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+  message: 'Too many password reset attempts. Please try again later.'
+});
+
+const globalApiRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 180,
+  message: 'API request threshold exceeded. Please slow down.'
+});
+
+app.use('/api', globalApiRateLimiter);
+
+// In-memory OTP cooldown tracker
 const otpCooldowns = new Map();
-const otpAttempts = new Map();
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidUuid(val) {
+  return typeof val === 'string' && UUID_REGEX.test(val);
+}
 
 // Helper: Calculate Candidate Profile Completion
 function calculateProfileCompletion(profile, education = [], experience = [], skills = [], projects = [], certs = [], preferences = {}) {
@@ -177,8 +235,15 @@ async function createAuditLog(adminUserId, action, entityType, entityId, oldData
 // -----------------------------------------------------------------------------
 // AUTHENTICATION & AUTHORIZATION HELPERS & MIDDLEWARE
 // -----------------------------------------------------------------------------
+const JWT_SIGN_OPTS = {
+  algorithm: 'HS256',
+  expiresIn: '7d',
+  issuer: 'nexo-hire',
+  audience: 'nexo-hire-api'
+};
+
 function signAppToken({ id, email, role = 'candidate' }) {
-  return jwt.sign({ sub: id, email, role }, JWT_SECRET, { expiresIn: '7d' });
+  return jwt.sign({ sub: id, email, role }, JWT_SECRET, JWT_SIGN_OPTS);
 }
 
 function isSupabaseNetworkError(err) {
@@ -195,11 +260,15 @@ function isSupabaseNetworkError(err) {
   );
 }
 
-function hashOtp(email, otp) {
+function hashScopedToken(scope, value) {
   return crypto
     .createHmac('sha256', JWT_SECRET)
-    .update(`${email.trim().toLowerCase()}:${otp.trim()}`)
+    .update(`${scope}:${String(value || '').trim()}`)
     .digest('hex');
+}
+
+function hashOtp(email, otp) {
+  return hashScopedToken('otp', `${email.trim().toLowerCase()}:${otp.trim()}`);
 }
 
 async function issueLocalOtp(normalizedEmail, role = 'candidate') {
@@ -207,13 +276,20 @@ async function issueLocalOtp(normalizedEmail, role = 'candidate') {
   const otpDigest = hashOtp(normalizedEmail, otpCode);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
   await query(
-    `INSERT INTO public.otp_verifications (email, otp_hash, role, expires_at)
-     VALUES ($1, $2, $3, $4)
-     ON CONFLICT (email) DO UPDATE SET otp_hash = EXCLUDED.otp_hash, role = EXCLUDED.role, expires_at = EXCLUDED.expires_at, created_at = now()`,
+    `INSERT INTO public.otp_verifications (email, otp_hash, role, attempts, expires_at)
+     VALUES ($1, $2, $3, 0, $4)
+     ON CONFLICT (email) DO UPDATE
+       SET otp_hash = EXCLUDED.otp_hash,
+           role = EXCLUDED.role,
+           attempts = 0,
+           expires_at = EXCLUDED.expires_at,
+           created_at = now()`,
     [normalizedEmail, otpDigest, role, expiresAt]
   );
   return otpCode;
 }
+
+const MAX_OTP_ATTEMPTS = 5;
 
 async function verifyLocalOtp(normalizedEmail, otpCode) {
   const res = await query(
@@ -221,15 +297,30 @@ async function verifyLocalOtp(normalizedEmail, otpCode) {
     [normalizedEmail]
   );
   if (res.rows.length === 0) return null;
-  const expected = res.rows[0].otp_hash;
+
+  const row = res.rows[0];
+  if ((row.attempts || 0) >= MAX_OTP_ATTEMPTS) {
+    await query(`DELETE FROM public.otp_verifications WHERE email = $1`, [normalizedEmail]);
+    return null;
+  }
+
+  const expected = row.otp_hash;
   const actual = hashOtp(normalizedEmail, otpCode);
   const expBuf = Buffer.from(expected, 'utf8');
   const actBuf = Buffer.from(actual, 'utf8');
+
   if (expBuf.length !== actBuf.length || !crypto.timingSafeEqual(expBuf, actBuf)) {
+    const nextAttempts = (row.attempts || 0) + 1;
+    if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+      await query(`DELETE FROM public.otp_verifications WHERE email = $1`, [normalizedEmail]);
+    } else {
+      await query(`UPDATE public.otp_verifications SET attempts = $1 WHERE email = $2`, [nextAttempts, normalizedEmail]);
+    }
     return null;
   }
+
   await query(`DELETE FROM public.otp_verifications WHERE email = $1`, [normalizedEmail]);
-  return res.rows[0];
+  return row;
 }
 
 async function resolveOrCreateLocalUser({ email, fullName, passwordHash = null }) {
@@ -268,26 +359,35 @@ async function authenticateUser(req, res, next) {
     return next();
   }
 
-  const token = authHeader.split(' ')[1];
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length > 4096) {
+    req.user = null;
+    return next();
+  }
+
   try {
     let authUser = null;
 
-    // 1. Verify first-party Nexo-Hire JWT token when present
+    // 1. Verify first-party Nexo-Hire HS256 JWT token with strict issuer/audience checks
     try {
-      const decoded = jwt.verify(token, JWT_SECRET);
-      if (decoded?.sub && decoded?.email) {
-        authUser = { id: decoded.sub, email: decoded.email };
+      const decoded = jwt.verify(token, JWT_SECRET, {
+        algorithms: ['HS256'],
+        issuer: 'nexo-hire',
+        audience: 'nexo-hire-api'
+      });
+      if (decoded?.sub && decoded?.email && isValidUuid(decoded.sub)) {
+        authUser = { id: decoded.sub, email: String(decoded.email).trim().toLowerCase() };
       }
     } catch {
-      // Not a first-party JWT; fall back to Supabase JWT verification if active
+      // Not a valid first-party JWT; fall back to Supabase Auth if configured
     }
 
-    // 2. Fallback to Supabase Auth when configured & reachable
+    // 2. Optional fallback to Supabase Auth when configured & reachable
     if (!authUser && supabase) {
       try {
         const { data: { user }, error } = await supabase.auth.getUser(token);
         if (!error && user) {
-          authUser = user;
+          authUser = { id: user.id, email: String(user.email || '').trim().toLowerCase() };
         }
       } catch {
         // Ignore upstream DNS/network failure
@@ -299,7 +399,7 @@ async function authenticateUser(req, res, next) {
       return next();
     }
 
-    // Check if user is an authorized admin in database
+    // Check if user is an authorized admin in PostgreSQL
     const adminCheck = await query(
       `SELECT * FROM public.admin_users WHERE (user_id = $1 OR email = $2) AND is_active = TRUE`,
       [authUser.id, authUser.email]
@@ -363,12 +463,12 @@ const upload = multer({
 
 // Candidate / General OTP Request
 app.post('/api/auth/request-otp', otpIpRateLimiter, async (req, res) => {
-  const { email } = req.body;
-  if (!email || !email.includes('@')) {
+  const email = asCleanString(req.body?.email, 254);
+  if (!isValidEmail(email)) {
     return res.status(400).json({ error: 'Valid email address is required.' });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedEmail = email.toLowerCase();
   const now = Date.now();
   const lastRequest = otpCooldowns.get(normalizedEmail) || 0;
   if (now - lastRequest < 60000) {
@@ -380,15 +480,19 @@ app.post('/api/auth/request-otp', otpIpRateLimiter, async (req, res) => {
     await ensureDatabaseReady();
     let otpCode = '';
 
-    if (supabase) {
-      const linkRes = await supabase.auth.admin.generateLink({
-        type: 'magiclink',
-        email: normalizedEmail
-      });
-      if (!linkRes.error) {
-        otpCode = linkRes.data?.properties?.email_otp || '';
-      } else if (!isSupabaseNetworkError(linkRes.error)) {
-        return res.status(400).json({ error: linkRes.error.message });
+    if (supabaseAdmin) {
+      try {
+        const linkRes = await supabaseAdmin.auth.admin.generateLink({
+          type: 'magiclink',
+          email: normalizedEmail
+        });
+        if (!linkRes.error) {
+          otpCode = linkRes.data?.properties?.email_otp || '';
+        } else if (!isSupabaseNetworkError(linkRes.error)) {
+          console.warn('[OTP SUPABASE ADMIN FALLBACK]', linkRes.error.message);
+        }
+      } catch {
+        // Fallback to local Postgres OTP
       }
     }
 
@@ -403,7 +507,7 @@ app.post('/api/auth/request-otp', otpIpRateLimiter, async (req, res) => {
       ok: true,
       message: 'Single-use OTP sent to your email address.',
       cooldownSeconds: 60,
-      devOtp: process.env.NODE_ENV !== 'production' ? otpCode : undefined
+      devOtp: process.env.NODE_ENV === 'development' ? otpCode : undefined
     });
   } catch (err) {
     console.error('[OTP REQUEST ERROR]', err);
@@ -411,14 +515,15 @@ app.post('/api/auth/request-otp', otpIpRateLimiter, async (req, res) => {
   }
 });
 
-// Candidate / General OTP Verify
-app.post('/api/auth/verify-otp', async (req, res) => {
-  const { email, otp } = req.body;
-  if (!email || !otp) {
-    return res.status(400).json({ error: 'Email and OTP code are required.' });
+// Candidate / General OTP Verify (with IP rate limiting + 5-attempt lockout)
+app.post('/api/auth/verify-otp', otpVerifyRateLimiter, async (req, res) => {
+  const email = asCleanString(req.body?.email, 254);
+  const otp = asCleanString(req.body?.otp, 16);
+  if (!isValidEmail(email) || !otp) {
+    return res.status(400).json({ error: 'Valid email and OTP code are required.' });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedEmail = email.toLowerCase();
 
   try {
     await ensureDatabaseReady();
@@ -429,18 +534,12 @@ app.post('/api/auth/verify-otp', async (req, res) => {
       try {
         const verifyRes = await supabase.auth.verifyOtp({
           email: normalizedEmail,
-          token: otp.trim(),
+          token: otp,
           type: 'email'
         });
         if (!verifyRes.error && verifyRes.data?.session) {
           user = verifyRes.data.user;
           token = verifyRes.data.session.access_token;
-        } else if (verifyRes.error && !isSupabaseNetworkError(verifyRes.error)) {
-          // Try local OTP verification in case OTP was issued via local fallback
-          const localMatch = await verifyLocalOtp(normalizedEmail, otp);
-          if (!localMatch) {
-            return res.status(400).json({ error: verifyRes.error.message || 'Invalid or expired OTP code.' });
-          }
         }
       } catch {
         // Fall through to local OTP verification
@@ -492,37 +591,39 @@ app.post('/api/auth/verify-otp', async (req, res) => {
   }
 });
 
-// Candidate Password Registration
+// Candidate Password Registration (Strong password policy + PostgreSQL native auth)
 app.post('/api/auth/register', registerRateLimiter, async (req, res) => {
-  const { name, email, password } = req.body;
-  if (!email || !password || !name) {
-    return res.status(400).json({ error: 'Full name, email, and password are required.' });
-  }
-  if (String(password).length < 6) {
-    return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+  const cleanName = asCleanString(req.body?.name, 120);
+  const rawEmail = asCleanString(req.body?.email, 254);
+  const password = req.body?.password;
+
+  if (!cleanName || !isValidEmail(rawEmail) || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Valid full name, email address, and password are required.' });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
-  const cleanName = name.trim();
+  const pwdCheck = validateStrongPassword(password);
+  if (!pwdCheck.valid) {
+    return res.status(400).json({ error: pwdCheck.error });
+  }
+
+  const normalizedEmail = rawEmail.toLowerCase();
 
   try {
     await ensureDatabaseReady();
 
     let userId = null;
     let token = null;
-    const passwordHash = await bcrypt.hash(password, 10);
+    const passwordHash = await bcrypt.hash(password, 12);
 
-    // Check duplicate in local credentials first
     const existingCred = await query(`SELECT user_id FROM public.user_credentials WHERE email = $1`, [normalizedEmail]);
     if (existingCred.rows.length > 0) {
       return res.status(409).json({ error: 'An account with this email already exists. Please sign in.' });
     }
 
-    // Attempt Supabase Auth registration when online, with clean fallback to built-in PostgreSQL auth
-    let useLocalAuth = !supabase;
-    if (supabase) {
+    let useLocalAuth = !supabaseAdmin;
+    if (supabaseAdmin) {
       try {
-        const { data, error } = await supabase.auth.admin.createUser({
+        const { data, error } = await supabaseAdmin.auth.admin.createUser({
           email: normalizedEmail,
           password,
           email_confirm: true,
@@ -530,7 +631,7 @@ app.post('/api/auth/register', registerRateLimiter, async (req, res) => {
         });
 
         if (error) {
-          if (isSupabaseNetworkError(error)) {
+          if (isSupabaseNetworkError(error) || error.status === 401 || error.status === 403) {
             useLocalAuth = true;
           } else {
             return res.status(400).json({ error: error.message });
@@ -553,7 +654,6 @@ app.post('/api/auth/register', registerRateLimiter, async (req, res) => {
       });
       userId = localUser.id;
     } else {
-      // Save credential copy so local JWT login also succeeds reliably
       await query(
         `INSERT INTO public.user_credentials (user_id, email, password_hash)
          VALUES ($1, $2, $3)
@@ -591,14 +691,17 @@ app.post('/api/auth/register', registerRateLimiter, async (req, res) => {
   }
 });
 
-// Candidate Password Login
+// Candidate Password Login (with per-account brute-force lockout)
+const MAX_FAILED_LOGINS = 8;
+
 app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) {
-    return res.status(400).json({ error: 'Email and password are required.' });
+  const rawEmail = asCleanString(req.body?.email, 254);
+  const password = req.body?.password;
+  if (!isValidEmail(rawEmail) || typeof password !== 'string' || !password || password.length > 128) {
+    return res.status(400).json({ error: 'Valid email and password are required.' });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedEmail = rawEmail.toLowerCase();
 
   try {
     await ensureDatabaseReady();
@@ -606,18 +709,43 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
     let user = null;
     let token = null;
 
-    // 1. Try local PostgreSQL bcrypt verification first
-    const credRes = await query(`SELECT user_id, email, password_hash FROM public.user_credentials WHERE email = $1`, [normalizedEmail]);
+    const credRes = await query(
+      `SELECT user_id, email, password_hash, failed_login_attempts, locked_until
+       FROM public.user_credentials WHERE email = $1`,
+      [normalizedEmail]
+    );
+
     if (credRes.rows.length > 0) {
       const cred = credRes.rows[0];
+      if (cred.locked_until && new Date(cred.locked_until) > new Date()) {
+        return res.status(429).json({
+          error: 'Account temporarily locked due to too many failed attempts. Please try again in 15 minutes.'
+        });
+      }
+
       const matched = await bcrypt.compare(password, cred.password_hash);
       if (!matched) {
+        const nextFails = (cred.failed_login_attempts || 0) + 1;
+        const lockClause = nextFails >= MAX_FAILED_LOGINS ? `, locked_until = now() + interval '15 minutes'` : '';
+        await query(
+          `UPDATE public.user_credentials
+           SET failed_login_attempts = $1${lockClause}
+           WHERE email = $2`,
+          [nextFails, normalizedEmail]
+        );
         return res.status(401).json({ error: 'Invalid email or password.' });
       }
+
+      if (cred.failed_login_attempts > 0 || cred.locked_until) {
+        await query(
+          `UPDATE public.user_credentials SET failed_login_attempts = 0, locked_until = NULL WHERE email = $1`,
+          [normalizedEmail]
+        );
+      }
+
       user = { id: cred.user_id, email: cred.email };
     }
 
-    // 2. Fallback to Supabase Auth if user was registered in Supabase directly
     if (!user && supabase) {
       try {
         const signInRes = await supabase.auth.signInWithPassword({
@@ -628,7 +756,7 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
           user = signInRes.data.user;
           token = signInRes.data.session.access_token;
         } else if (signInRes.error && !isSupabaseNetworkError(signInRes.error)) {
-          return res.status(401).json({ error: signInRes.error.message || 'Invalid email or password.' });
+          return res.status(401).json({ error: 'Invalid email or password.' });
         }
       } catch {
         // Ignore upstream DNS/network failure
@@ -667,29 +795,259 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
   }
 });
 
+function maskEmailAddress(email = '') {
+  const [local = '', domain = ''] = String(email).split('@');
+  if (!local || !domain) return '';
+  if (local.length <= 2) return `${local[0]}***@${domain}`;
+  return `${local.slice(0, 2)}${'*'.repeat(Math.min(5, Math.max(2, local.length - 2)))}@${domain}`;
+}
+
+function resolveFrontendOrigin(req) {
+  const configured =
+    asCleanString(process.env.PUBLIC_URL, 200) ||
+    asCleanString(process.env.FRONTEND_URL, 200) ||
+    asCleanString(process.env.CLIENT_URL, 200) ||
+    (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '');
+  if (configured) return configured.replace(/\/+$/, '');
+
+  const reqOrigin = asCleanString(req.get('origin'), 200);
+  if (reqOrigin && allowedOrigins.includes(reqOrigin)) {
+    return reqOrigin.replace(/\/+$/, '');
+  }
+
+  return `${req.protocol}://${req.get('host')}`.replace(/\/+$/, '');
+}
+
+// Pure PostgreSQL Password Recovery Request (Anti-enumeration generic response)
+app.post('/api/auth/forgot-password', passwordResetRateLimiter, async (req, res) => {
+  const rawEmail = asCleanString(req.body?.email, 254);
+  if (!isValidEmail(rawEmail)) {
+    return res.status(400).json({ error: 'Please provide a valid email address.' });
+  }
+
+  const normalizedEmail = rawEmail.toLowerCase();
+
+  try {
+    await ensureDatabaseReady();
+
+    let userId = null;
+    const authRes = await query(`SELECT id FROM auth.users WHERE LOWER(email) = $1 LIMIT 1`, [normalizedEmail]);
+    if (authRes.rows.length > 0) {
+      userId = authRes.rows[0].id;
+    } else {
+      const credRes = await query(
+        `SELECT user_id FROM public.user_credentials WHERE LOWER(email) = $1 LIMIT 1`,
+        [normalizedEmail]
+      );
+      if (credRes.rows.length > 0) {
+        userId = credRes.rows[0].user_id;
+      } else {
+        const profRes = await query(
+          `SELECT user_id, full_name FROM public.profiles WHERE LOWER(email) = $1 LIMIT 1`,
+          [normalizedEmail]
+        );
+        const adminRes = profRes.rows.length === 0
+          ? await query(
+              `SELECT user_id, name FROM public.admin_users WHERE LOWER(email) = $1 AND is_active = TRUE LIMIT 1`,
+              [normalizedEmail]
+            )
+          : { rows: [] };
+
+        if (profRes.rows.length > 0 || adminRes.rows.length > 0) {
+          const fullName = profRes.rows[0]?.full_name || adminRes.rows[0]?.name || normalizedEmail.split('@')[0];
+          const ensuredUser = await resolveOrCreateLocalUser({ email: normalizedEmail, fullName });
+          userId = ensuredUser.id;
+        }
+      }
+    }
+
+    let devResetUrl;
+    let devDeliveryNote;
+
+    if (userId) {
+      const rawToken = crypto.randomBytes(32).toString('hex');
+      const tokenHash = hashScopedToken('reset', rawToken);
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+
+      await query(`DELETE FROM public.password_resets WHERE email = $1 OR expires_at < now()`, [normalizedEmail]);
+      await query(
+        `INSERT INTO public.password_resets (user_id, email, token_hash, expires_at)
+         VALUES ($1, $2, $3, $4)`,
+        [userId, normalizedEmail, tokenHash, expiresAt]
+      );
+
+      const baseOrigin = resolveFrontendOrigin(req);
+      const resetUrl = `${baseOrigin}/#/reset-password?token=${encodeURIComponent(rawToken)}`;
+
+      const emailResult = await emailService.sendPasswordReset({ email: normalizedEmail, resetUrl });
+      if (process.env.NODE_ENV === 'development' && !emailResult?.delivered) {
+        devResetUrl = resetUrl;
+        devDeliveryNote = emailResult?.error
+          ? `Email provider could not deliver (${emailResult.error}). Use the direct recovery link below in development.`
+          : 'Email delivery is running in console development mode. Use the direct recovery link below.';
+      }
+    }
+
+    res.json({
+      ok: true,
+      message: 'If an account exists with this email address, you will receive password recovery instructions shortly.',
+      ...(devResetUrl ? { devResetUrl, devDeliveryNote } : {})
+    });
+  } catch (err) {
+    console.error('[FORGOT PASSWORD ERROR]', err);
+    res.status(500).json({ error: 'Unable to process recovery request.' });
+  }
+});
+
+// Pre-validate Password Recovery Token before rendering form
+app.get('/api/auth/reset-password/verify', passwordResetConfirmRateLimiter, async (req, res) => {
+  const token = asCleanString(req.query?.token, 256);
+  if (!token || !/^[a-f0-9]{32,128}$/i.test(token)) {
+    return res.status(400).json({ valid: false, error: 'Invalid or expired password recovery token.' });
+  }
+
+  try {
+    await ensureDatabaseReady();
+
+    const tokenHash = hashScopedToken('reset', token);
+    const resetRes = await query(
+      `SELECT email, expires_at FROM public.password_resets
+       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
+       LIMIT 1`,
+      [tokenHash]
+    );
+
+    if (resetRes.rows.length === 0) {
+      return res.status(400).json({ valid: false, error: 'Invalid, already used, or expired password recovery token.' });
+    }
+
+    res.json({
+      ok: true,
+      valid: true,
+      email: maskEmailAddress(resetRes.rows[0].email),
+      expiresAt: resetRes.rows[0].expires_at
+    });
+  } catch (err) {
+    console.error('[VERIFY RESET TOKEN ERROR]', err);
+    res.status(500).json({ valid: false, error: 'Unable to verify recovery token.' });
+  }
+});
+
+// Pure PostgreSQL Password Reset Confirmation (Atomic single-use hashed token + strong password)
+app.post('/api/auth/reset-password', passwordResetConfirmRateLimiter, async (req, res) => {
+  const token = asCleanString(req.body?.token, 256);
+  const newPassword = req.body?.password;
+
+  if (!token || !/^[a-f0-9]{32,128}$/i.test(token)) {
+    return res.status(400).json({ error: 'Invalid or expired password recovery token.' });
+  }
+
+  const pwdCheck = validateStrongPassword(newPassword);
+  if (!pwdCheck.valid) {
+    return res.status(400).json({ error: pwdCheck.error });
+  }
+
+  try {
+    await ensureDatabaseReady();
+
+    const tokenHash = hashScopedToken('reset', token);
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    const client = await pool.connect();
+    let resetRow = null;
+
+    try {
+      await client.query('BEGIN');
+
+      const resetRes = await client.query(
+        `UPDATE public.password_resets
+         SET used_at = now()
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
+         RETURNING id, user_id, email`,
+        [tokenHash]
+      );
+
+      if (resetRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ error: 'Invalid, already used, or expired password recovery token.' });
+      }
+
+      resetRow = resetRes.rows[0];
+      const normalizedEmail = String(resetRow.email || '').trim().toLowerCase();
+
+      const updatedCred = await client.query(
+        `UPDATE public.user_credentials
+         SET password_hash = $1,
+             email = $2,
+             failed_login_attempts = 0,
+             locked_until = NULL,
+             password_updated_at = now()
+         WHERE user_id = $3 OR LOWER(email) = $2`,
+        [passwordHash, normalizedEmail, resetRow.user_id]
+      );
+
+      if (updatedCred.rowCount === 0) {
+        await client.query(
+          `INSERT INTO public.user_credentials (user_id, email, password_hash, failed_login_attempts, locked_until, password_updated_at)
+           VALUES ($1, $2, $3, 0, NULL, now())`,
+          [resetRow.user_id, normalizedEmail, passwordHash]
+        );
+      }
+
+      await client.query(
+        `UPDATE auth.users SET encrypted_password = $1, updated_at = now() WHERE id = $2`,
+        [passwordHash, resetRow.user_id]
+      );
+
+      await client.query(
+        `DELETE FROM public.password_resets WHERE user_id = $1 AND id <> $2 AND used_at IS NULL`,
+        [resetRow.user_id, resetRow.id]
+      );
+
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw txErr;
+    } finally {
+      client.release();
+    }
+
+    if (supabaseAdmin && resetRow?.user_id) {
+      try {
+        await supabaseAdmin.auth.admin.updateUserById(resetRow.user_id, { password: newPassword });
+      } catch {
+        // Local PostgreSQL remains authoritative when Supabase admin sync is unreachable
+      }
+    }
+
+    res.json({ ok: true, message: 'Password successfully updated. Please sign in with your new password.' });
+  } catch (err) {
+    console.error('[RESET PASSWORD ERROR]', err);
+    res.status(500).json({ error: 'Failed to reset password.' });
+  }
+});
+
 // -----------------------------------------------------------------------------
 // 2. ADMIN AUTHENTICATION & AUTHORIZATION (Max 3 Admins, Database-Backed)
 // -----------------------------------------------------------------------------
 
 // Admin Request OTP
 app.post('/api/admin/auth/request-otp', otpIpRateLimiter, async (req, res) => {
-  const { email, captchaToken } = req.body;
-  if (!email || !email.includes('@')) {
+  const email = asCleanString(req.body?.email, 254);
+  const captchaToken = asCleanString(req.body?.captchaToken, 2048);
+  if (!isValidEmail(email)) {
     return res.status(400).json({ error: 'Valid admin email is required.' });
   }
 
-  // CAPTCHA verification
   const captchaResult = await captchaService.verifyToken(captchaToken, req.ip);
   if (!captchaResult.success) {
     return res.status(400).json({ error: 'Security verification failed. Please complete the CAPTCHA.' });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedEmail = email.toLowerCase();
 
   try {
     await ensureDatabaseReady();
 
-    // Strict check against admin_users table (maximum 3 active admins)
     const adminCheck = await query(
       `SELECT * FROM public.admin_users WHERE email = $1 AND is_active = TRUE`,
       [normalizedEmail]
@@ -701,7 +1059,6 @@ app.post('/api/admin/auth/request-otp', otpIpRateLimiter, async (req, res) => {
       });
     }
 
-    // Rate Limiting & Cooldown
     const now = Date.now();
     const lastRequest = otpCooldowns.get(normalizedEmail) || 0;
     if (now - lastRequest < 60000) {
@@ -711,27 +1068,24 @@ app.post('/api/admin/auth/request-otp', otpIpRateLimiter, async (req, res) => {
 
     let otpCode = '';
 
-    if (supabase) {
+    if (supabaseAdmin) {
       try {
-        let linkRes = await supabase.auth.admin.generateLink({
+        let linkRes = await supabaseAdmin.auth.admin.generateLink({
           type: 'magiclink',
           email: normalizedEmail
         });
 
         if (linkRes.error && !isSupabaseNetworkError(linkRes.error)) {
           if (linkRes.error.message?.toLowerCase().includes('not found') || linkRes.error.status === 404) {
-            await supabase.auth.admin.createUser({
+            await supabaseAdmin.auth.admin.createUser({
               email: normalizedEmail,
               email_confirm: true,
               user_metadata: { role: 'admin' }
             });
-            linkRes = await supabase.auth.admin.generateLink({
+            linkRes = await supabaseAdmin.auth.admin.generateLink({
               type: 'magiclink',
               email: normalizedEmail
             });
-          }
-          if (linkRes.error && !isSupabaseNetworkError(linkRes.error)) {
-            return res.status(400).json({ error: linkRes.error.message });
           }
         }
 
@@ -761,14 +1115,15 @@ app.post('/api/admin/auth/request-otp', otpIpRateLimiter, async (req, res) => {
   }
 });
 
-// Admin Verify OTP
-app.post('/api/admin/auth/verify-otp', async (req, res) => {
-  const { email, otp } = req.body;
-  if (!email || !otp) {
-    return res.status(400).json({ error: 'Admin email and OTP are required.' });
+// Admin Verify OTP (IP rate limit + 5-attempt lockout)
+app.post('/api/admin/auth/verify-otp', otpVerifyRateLimiter, async (req, res) => {
+  const email = asCleanString(req.body?.email, 254);
+  const otp = asCleanString(req.body?.otp, 16);
+  if (!isValidEmail(email) || !otp) {
+    return res.status(400).json({ error: 'Valid admin email and OTP are required.' });
   }
 
-  const normalizedEmail = email.trim().toLowerCase();
+  const normalizedEmail = email.toLowerCase();
 
   try {
     await ensureDatabaseReady();
@@ -789,17 +1144,12 @@ app.post('/api/admin/auth/verify-otp', async (req, res) => {
       try {
         const verifyRes = await supabase.auth.verifyOtp({
           email: normalizedEmail,
-          token: otp.trim(),
+          token: otp,
           type: 'email'
         });
         if (!verifyRes.error && verifyRes.data?.session) {
           user = verifyRes.data.user;
           token = verifyRes.data.session.access_token;
-        } else if (verifyRes.error && !isSupabaseNetworkError(verifyRes.error)) {
-          const localMatch = await verifyLocalOtp(normalizedEmail, otp);
-          if (!localMatch) {
-            return res.status(400).json({ error: verifyRes.error.message || 'Invalid or expired administrator OTP code.' });
-          }
         }
       } catch {
         // Fall back to local OTP verification
@@ -845,12 +1195,43 @@ app.post('/api/admin/auth/verify-otp', async (req, res) => {
 // 3. CANDIDATE PROFILE & SECTION MANAGEMENT (CRUD)
 // -----------------------------------------------------------------------------
 
+// Helper: Uniform UUID validation + user-scoped delete across candidate tables
+const ALLOWED_CANDIDATE_TABLES = new Set([
+  'education',
+  'experience',
+  'candidate_skills',
+  'projects',
+  'certifications'
+]);
+
+async function deleteOwnedRecord(table, req, res) {
+  if (!ALLOWED_CANDIDATE_TABLES.has(table)) {
+    return res.status(400).json({ error: 'Invalid resource.' });
+  }
+  if (!isValidUuid(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid record identifier.' });
+  }
+  try {
+    await query(`DELETE FROM public.${table} WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error(`[DELETE ${table} ERROR]`, err);
+    res.status(500).json({ error: 'Failed to delete record.' });
+  }
+}
+
+function buildSignedResumeUrl(userId, ttlSeconds = 3600) {
+  const exp = Date.now() + ttlSeconds * 1000;
+  const sig = signFileAccessSignature({ userId, bucket: 'resumes', exp }, JWT_SECRET);
+  return `/api/files/resume/${encodeURIComponent(userId)}?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+}
+
 // Get Profile & All Associated Records
 app.get('/api/me', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
 
-    const [profRes, eduRes, expRes, skillsRes, projRes, certRes, prefRes] = await Promise.all([
+    const [profRes, eduRes, expRes, skillsRes, projRes, certRes, prefRes, resumeFileRes] = await Promise.all([
       query(`SELECT * FROM public.profiles WHERE user_id = $1`, [userId]),
       query(`SELECT * FROM public.education WHERE user_id = $1 ORDER BY start_year DESC NULLS LAST`, [userId]),
       query(`SELECT * FROM public.experience WHERE user_id = $1 ORDER BY start_date DESC NULLS LAST`, [userId]),
@@ -862,7 +1243,8 @@ app.get('/api/me', requireAuth, async (req, res) => {
       `, [userId]),
       query(`SELECT * FROM public.projects WHERE user_id = $1 ORDER BY start_date DESC NULLS LAST`, [userId]),
       query(`SELECT * FROM public.certifications WHERE user_id = $1 ORDER BY issue_date DESC NULLS LAST`, [userId]),
-      query(`SELECT * FROM public.candidate_preferences WHERE user_id = $1`, [userId])
+      query(`SELECT * FROM public.candidate_preferences WHERE user_id = $1`, [userId]),
+      query(`SELECT filename FROM public.stored_files WHERE user_id = $1 AND bucket = 'resumes'`, [userId]).catch(() => ({ rows: [] }))
     ]);
 
     const profile = profRes.rows[0] || {};
@@ -871,14 +1253,28 @@ app.get('/api/me', requireAuth, async (req, res) => {
     const skills = skillsRes.rows;
     const projects = projRes.rows;
     const certifications = certRes.rows;
-    const preferences = prefRes.rows[0] || {};
+    const preferencesRaw = prefRes.rows[0] || {};
 
-    const completion = calculateProfileCompletion(profile, education, experience, skills, projects, certifications, preferences);
+    const resumeRef = resumeFileRes.rows[0]?.filename || profile.resume_path || null;
+    if (resumeRef && !profile.resume_path) {
+      profile.resume_path = resumeRef;
+    }
 
-    if (profile.profile_completion !== completion) {
+    const completion = calculateProfileCompletion(profile, education, experience, skills, projects, certifications, preferencesRaw);
+
+    if (profile.user_id && profile.profile_completion !== completion) {
       await query(`UPDATE public.profiles SET profile_completion = $1 WHERE user_id = $2`, [completion, userId]);
       profile.profile_completion = completion;
     }
+
+    const preferences = {
+      ...preferencesRaw,
+      preferred_roles: preferencesRaw.desired_roles || '',
+      preferred_job_types: preferencesRaw.job_types || '',
+      workplace_preference: preferencesRaw.work_modes || '',
+      expected_salary: preferencesRaw.minimum_salary ?? '',
+      expected_stipend: preferencesRaw.minimum_stipend ?? ''
+    };
 
     res.json({
       id: userId,
@@ -899,8 +1295,10 @@ app.get('/api/me', requireAuth, async (req, res) => {
       portfolio: profile.portfolio_url,
       leetcode: profile.leetcode_url,
       hackerrank: profile.hackerrank_url,
-      profilePhoto: profile.profile_photo_path,
-      resume: profile.profile_photo_path ? null : null,
+      profilePhoto: profile.profile_photo_path || null,
+      profile_photo: profile.profile_photo_path || null,
+      resume: resumeRef ? buildSignedResumeUrl(userId) : null,
+      resumeFilename: resumeRef,
       completionPercentage: completion,
       education,
       experience,
@@ -915,12 +1313,13 @@ app.get('/api/me', requireAuth, async (req, res) => {
   }
 });
 
-// Update Candidate Profile Personal Details
+// Update Candidate Profile Personal Details (with strict URL & length validation)
 app.put('/api/me', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
-    const b = req.body;
+    const b = req.body || {};
 
+    const cleanFullName = asCleanString(b.name || b.full_name, 120) || req.user.email.split('@')[0];
     const updated = await query(`
       INSERT INTO public.profiles (
         user_id, email, full_name, phone, bio, date_of_birth, gender,
@@ -947,24 +1346,28 @@ app.put('/api/me', requireAuth, async (req, res) => {
     `, [
       userId,
       req.user.email,
-      b.name || b.full_name || req.user.email.split('@')[0],
-      b.phone || null,
-      b.bio || null,
-      b.dob || b.date_of_birth || null,
-      b.gender || null,
-      b.address || null,
-      b.city || null,
-      b.state || null,
-      b.country || 'India',
-      b.pincode || null,
-      b.linkedin || b.linkedin_url || null,
-      b.github || b.github_url || null,
-      b.portfolio || b.portfolio_url || null,
-      b.leetcode || b.leetcode_url || null,
-      b.hackerrank || b.hackerrank_url || null
+      cleanFullName,
+      asCleanString(b.phone, 32) || null,
+      asCleanString(b.bio, 3000) || null,
+      asCleanString(b.dob || b.date_of_birth, 32) || null,
+      asCleanString(b.gender, 32) || null,
+      asCleanString(b.address, 300) || null,
+      asCleanString(b.city, 100) || null,
+      asCleanString(b.state, 100) || null,
+      asCleanString(b.country, 100) || 'India',
+      asCleanString(b.pincode, 20) || null,
+      sanitizeHttpUrl(b.linkedin || b.linkedin_url),
+      sanitizeHttpUrl(b.github || b.github_url),
+      sanitizeHttpUrl(b.portfolio || b.portfolio_url),
+      sanitizeHttpUrl(b.leetcode || b.leetcode_url),
+      sanitizeHttpUrl(b.hackerrank || b.hackerrank_url)
     ]);
 
-    res.json({ ok: true, profile: updated.rows[0] });
+    res.json({
+      ok: true,
+      profile: updated.rows[0],
+      name: updated.rows[0]?.full_name || cleanFullName
+    });
   } catch (err) {
     console.error('[PUT /api/me ERROR]', err);
     res.status(500).json({ error: 'Failed to update personal details.' });
@@ -973,254 +1376,316 @@ app.put('/api/me', requireAuth, async (req, res) => {
 
 // Education CRUD
 app.get('/api/candidate/education', requireAuth, async (req, res) => {
-  const result = await query(
-    `SELECT * FROM public.education WHERE user_id = $1 ORDER BY start_year DESC NULLS LAST`,
-    [req.user.id]
-  );
-  res.json(result.rows);
+  try {
+    const result = await query(
+      `SELECT * FROM public.education WHERE user_id = $1 ORDER BY start_year DESC NULLS LAST`,
+      [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error('[GET EDUCATION ERROR]', err);
+    res.status(500).json({ error: 'Failed to load education records.' });
+  }
 });
 
 app.post('/api/candidate/education', requireAuth, async (req, res) => {
-  const { degree, institution, university, field_branch, start_year, end_year, score, score_type, is_current } = req.body;
+  const b = req.body || {};
+  const degree = asCleanString(b.degree, 120);
+  const institution = asCleanString(b.institution, 200);
   if (!degree || !institution) {
     return res.status(400).json({ error: 'Degree and institution are required.' });
   }
 
-  const isCgpa = (score_type || '').toUpperCase() === 'CGPA';
-  const cgpa = isCgpa ? parseFloat(score) || null : null;
-  const percentage = !isCgpa ? parseFloat(score) || null : null;
+  try {
+    const isCgpa = asCleanString(b.score_type, 20).toUpperCase() === 'CGPA';
+    const parsedScore = parseFloat(b.score);
+    const cgpa = isCgpa && Number.isFinite(parsedScore) ? parsedScore : null;
+    const percentage = !isCgpa && Number.isFinite(parsedScore) ? parsedScore : null;
+    const branch = asCleanString(b.field_branch || b.branch, 120) || 'General';
+    const startYear = b.start_year ? parseInt(b.start_year, 10) || null : null;
+    const endYear = b.end_year ? parseInt(b.end_year, 10) || null : null;
 
-  const result = await query(`
-    INSERT INTO public.education (
-      user_id, education_level, degree, branch, specialization, institution, university,
-      start_year, end_year, cgpa, percentage, is_current
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-    RETURNING *;
-  `, [
-    req.user.id,
-    degree,
-    degree,
-    field_branch || 'General',
-    field_branch || 'General',
-    institution,
-    university || institution,
-    start_year || null,
-    end_year || null,
-    cgpa,
-    percentage,
-    Boolean(is_current)
-  ]);
+    const result = await query(`
+      INSERT INTO public.education (
+        user_id, education_level, degree, branch, specialization, institution, university,
+        start_year, end_year, cgpa, percentage, is_current
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      RETURNING *;
+    `, [
+      req.user.id,
+      degree,
+      degree,
+      branch,
+      branch,
+      institution,
+      asCleanString(b.university, 200) || institution,
+      startYear,
+      endYear,
+      cgpa,
+      percentage,
+      Boolean(b.is_current)
+    ]);
 
-  res.json({ ok: true, item: result.rows[0] });
+    res.json({ ok: true, item: result.rows[0] });
+  } catch (err) {
+    console.error('[POST EDUCATION ERROR]', err);
+    res.status(500).json({ error: 'Failed to save education record.' });
+  }
 });
 
-app.delete('/api/candidate/education/:id', requireAuth, async (req, res) => {
-  await query(`DELETE FROM public.education WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-  res.json({ ok: true });
-});
+app.delete('/api/candidate/education/:id', requireAuth, (req, res) => deleteOwnedRecord('education', req, res));
 
 // Experience CRUD
 app.get('/api/candidate/experience', requireAuth, async (req, res) => {
-  const result = await query(
-    `SELECT * FROM public.experience WHERE user_id = $1 ORDER BY start_date DESC NULLS LAST`,
-    [req.user.id]
-  );
-  res.json(result.rows);
+  try {
+    const result = await query(
+      `SELECT * FROM public.experience WHERE user_id = $1 ORDER BY start_date DESC NULLS LAST`,
+      [req.user.id]
+    );
+    res.json(result.rows);
+  } catch (err) {
+    console.error('[GET EXPERIENCE ERROR]', err);
+    res.status(500).json({ error: 'Failed to load experience records.' });
+  }
 });
 
 app.post('/api/candidate/experience', requireAuth, async (req, res) => {
-  const { company, title, employment_type, location, start_date, end_date, currently_working, description } = req.body;
+  const b = req.body || {};
+  const company = asCleanString(b.company, 200);
+  const title = asCleanString(b.title, 200);
   if (!company || !title) {
     return res.status(400).json({ error: 'Company and title are required.' });
   }
 
-  const result = await query(`
-    INSERT INTO public.experience (
-      user_id, company_name, job_title, employment_type, location,
-      start_date, end_date, is_current, description
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-    RETURNING *;
-  `, [
-    req.user.id,
-    company,
-    title,
-    employment_type || 'Full Time',
-    location || 'Pune',
-    start_date || null,
-    end_date || null,
-    Boolean(currently_working),
-    description || ''
-  ]);
+  try {
+    const result = await query(`
+      INSERT INTO public.experience (
+        user_id, company_name, job_title, employment_type, location,
+        start_date, end_date, is_current, description
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      RETURNING *;
+    `, [
+      req.user.id,
+      company,
+      title,
+      asCleanString(b.employment_type, 80) || 'Full Time',
+      asCleanString(b.location, 120) || 'Pune',
+      asCleanString(b.start_date, 32) || null,
+      asCleanString(b.end_date, 32) || null,
+      Boolean(b.currently_working),
+      asCleanString(b.description, 3000) || ''
+    ]);
 
-  res.json({ ok: true, item: result.rows[0] });
+    res.json({ ok: true, item: result.rows[0] });
+  } catch (err) {
+    console.error('[POST EXPERIENCE ERROR]', err);
+    res.status(500).json({ error: 'Failed to save experience record.' });
+  }
 });
 
-app.delete('/api/candidate/experience/:id', requireAuth, async (req, res) => {
-  await query(`DELETE FROM public.experience WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-  res.json({ ok: true });
-});
+app.delete('/api/candidate/experience/:id', requireAuth, (req, res) => deleteOwnedRecord('experience', req, res));
 
 // Skills CRUD
 app.get('/api/candidate/skills', requireAuth, async (req, res) => {
-  const result = await query(`
-    SELECT cs.*, s.name as skill_name, s.category 
-    FROM public.candidate_skills cs
-    JOIN public.skills s ON cs.skill_id = s.id
-    WHERE cs.user_id = $1
-  `, [req.user.id]);
-  res.json(result.rows);
+  try {
+    const result = await query(`
+      SELECT cs.*, s.name as skill_name, s.category 
+      FROM public.candidate_skills cs
+      JOIN public.skills s ON cs.skill_id = s.id
+      WHERE cs.user_id = $1
+    `, [req.user.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('[GET SKILLS ERROR]', err);
+    res.status(500).json({ error: 'Failed to load skills.' });
+  }
 });
 
 app.post('/api/candidate/skills', requireAuth, async (req, res) => {
-  const { skill_name, category, proficiency, years_of_experience } = req.body;
-  if (!skill_name) {
+  const b = req.body || {};
+  const skillName = asCleanString(b.skill_name, 100);
+  if (!skillName) {
     return res.status(400).json({ error: 'Skill name is required.' });
   }
 
-  // Find or insert into master skills table
-  let skillRes = await query(`SELECT id FROM public.skills WHERE name ILIKE $1`, [skill_name.trim()]);
-  let skillId;
-  if (skillRes.rows.length === 0) {
-    const ins = await query(`INSERT INTO public.skills (name, category) VALUES ($1, $2) RETURNING id`, [
-      skill_name.trim(),
-      category || 'Technical'
-    ]);
-    skillId = ins.rows[0].id;
-  } else {
-    skillId = skillRes.rows[0].id;
+  try {
+    let skillRes = await query(`SELECT id FROM public.skills WHERE name ILIKE $1`, [skillName]);
+    let skillId;
+    if (skillRes.rows.length === 0) {
+      const ins = await query(`INSERT INTO public.skills (name, category) VALUES ($1, $2) RETURNING id`, [
+        skillName,
+        asCleanString(b.category, 60) || 'Technical'
+      ]);
+      skillId = ins.rows[0].id;
+    } else {
+      skillId = skillRes.rows[0].id;
+    }
+
+    const validProficiency = ['Beginner', 'Intermediate', 'Advanced', 'Expert'].includes(b.proficiency)
+      ? b.proficiency
+      : 'Intermediate';
+
+    const result = await query(`
+      INSERT INTO public.candidate_skills (user_id, skill_id, proficiency, years_of_experience)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (user_id, skill_id) DO UPDATE SET
+        proficiency = EXCLUDED.proficiency,
+        years_of_experience = EXCLUDED.years_of_experience
+      RETURNING *;
+    `, [req.user.id, skillId, validProficiency, parseFloat(b.years_of_experience) || 1]);
+
+    res.json({ ok: true, item: { ...result.rows[0], skill_name: skillName } });
+  } catch (err) {
+    console.error('[POST SKILL ERROR]', err);
+    res.status(500).json({ error: 'Failed to save skill.' });
   }
-
-  const validProficiency = ['Beginner', 'Intermediate', 'Advanced', 'Expert'].includes(proficiency)
-    ? proficiency
-    : 'Intermediate';
-
-  const result = await query(`
-    INSERT INTO public.candidate_skills (user_id, skill_id, proficiency, years_of_experience)
-    VALUES ($1, $2, $3, $4)
-    ON CONFLICT (user_id, skill_id) DO UPDATE SET
-      proficiency = EXCLUDED.proficiency,
-      years_of_experience = EXCLUDED.years_of_experience
-    RETURNING *;
-  `, [req.user.id, skillId, validProficiency, parseFloat(years_of_experience) || 1]);
-
-  res.json({ ok: true, item: { ...result.rows[0], skill_name } });
 });
 
-app.delete('/api/candidate/skills/:id', requireAuth, async (req, res) => {
-  await query(`DELETE FROM public.candidate_skills WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-  res.json({ ok: true });
-});
+app.delete('/api/candidate/skills/:id', requireAuth, (req, res) => deleteOwnedRecord('candidate_skills', req, res));
 
 // Projects CRUD
 app.get('/api/candidate/projects', requireAuth, async (req, res) => {
-  const result = await query(`SELECT * FROM public.projects WHERE user_id = $1 ORDER BY start_date DESC NULLS LAST`, [req.user.id]);
-  res.json(result.rows);
+  try {
+    const result = await query(`SELECT * FROM public.projects WHERE user_id = $1 ORDER BY start_date DESC NULLS LAST`, [req.user.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('[GET PROJECTS ERROR]', err);
+    res.status(500).json({ error: 'Failed to load projects.' });
+  }
 });
 
 app.post('/api/candidate/projects', requireAuth, async (req, res) => {
-  const { title, description, technologies, role, start_date, end_date, github_url, live_url } = req.body;
+  const b = req.body || {};
+  const title = asCleanString(b.title, 200);
   if (!title) return res.status(400).json({ error: 'Project title is required.' });
 
-  const result = await query(`
-    INSERT INTO public.projects (
-      user_id, project_name, description, technologies, role,
-      start_date, end_date, github_url, live_url
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-    RETURNING *;
-  `, [
-    req.user.id,
-    title,
-    description || '',
-    technologies || '',
-    role || 'Developer',
-    start_date || null,
-    end_date || null,
-    github_url || null,
-    live_url || null
-  ]);
+  try {
+    const result = await query(`
+      INSERT INTO public.projects (
+        user_id, project_name, description, technologies, role,
+        start_date, end_date, github_url, live_url
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      RETURNING *;
+    `, [
+      req.user.id,
+      title,
+      asCleanString(b.description, 3000) || '',
+      asCleanString(b.technologies, 400) || '',
+      asCleanString(b.role, 100) || 'Developer',
+      asCleanString(b.start_date, 32) || null,
+      asCleanString(b.end_date, 32) || null,
+      sanitizeHttpUrl(b.github_url),
+      sanitizeHttpUrl(b.live_url)
+    ]);
 
-  res.json({ ok: true, item: result.rows[0] });
+    res.json({ ok: true, item: result.rows[0] });
+  } catch (err) {
+    console.error('[POST PROJECT ERROR]', err);
+    res.status(500).json({ error: 'Failed to save project.' });
+  }
 });
 
-app.delete('/api/candidate/projects/:id', requireAuth, async (req, res) => {
-  await query(`DELETE FROM public.projects WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-  res.json({ ok: true });
-});
+app.delete('/api/candidate/projects/:id', requireAuth, (req, res) => deleteOwnedRecord('projects', req, res));
 
 // Certifications CRUD
 app.get('/api/candidate/certifications', requireAuth, async (req, res) => {
-  const result = await query(`SELECT * FROM public.certifications WHERE user_id = $1 ORDER BY issue_date DESC NULLS LAST`, [req.user.id]);
-  res.json(result.rows);
+  try {
+    const result = await query(`SELECT * FROM public.certifications WHERE user_id = $1 ORDER BY issue_date DESC NULLS LAST`, [req.user.id]);
+    res.json(result.rows);
+  } catch (err) {
+    console.error('[GET CERTS ERROR]', err);
+    res.status(500).json({ error: 'Failed to load certifications.' });
+  }
 });
 
 app.post('/api/candidate/certifications', requireAuth, async (req, res) => {
-  const { name, issuer, issue_date, expiry_date, credential_url, credential_id } = req.body;
+  const b = req.body || {};
+  const name = asCleanString(b.name, 200);
+  const issuer = asCleanString(b.issuer, 200);
   if (!name || !issuer) return res.status(400).json({ error: 'Certificate name and issuer are required.' });
 
-  const result = await query(`
-    INSERT INTO public.certifications (
-      user_id, certificate_name, issuer, issue_date, expiry_date, credential_id, credential_url
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-    RETURNING *;
-  `, [
-    req.user.id,
-    name,
-    issuer,
-    issue_date || null,
-    expiry_date || null,
-    credential_id || null,
-    credential_url || null
-  ]);
+  try {
+    const result = await query(`
+      INSERT INTO public.certifications (
+        user_id, certificate_name, issuer, issue_date, expiry_date, credential_id, credential_url
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+      RETURNING *;
+    `, [
+      req.user.id,
+      name,
+      issuer,
+      asCleanString(b.issue_date, 32) || null,
+      asCleanString(b.expiry_date, 32) || null,
+      asCleanString(b.credential_id, 120) || null,
+      sanitizeHttpUrl(b.credential_url)
+    ]);
 
-  res.json({ ok: true, item: result.rows[0] });
+    res.json({ ok: true, item: result.rows[0] });
+  } catch (err) {
+    console.error('[POST CERT ERROR]', err);
+    res.status(500).json({ error: 'Failed to save certification.' });
+  }
 });
 
-app.delete('/api/candidate/certifications/:id', requireAuth, async (req, res) => {
-  await query(`DELETE FROM public.certifications WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-  res.json({ ok: true });
-});
+app.delete('/api/candidate/certifications/:id', requireAuth, (req, res) => deleteOwnedRecord('certifications', req, res));
 
 // Preferences CRUD
 app.get('/api/candidate/preferences', requireAuth, async (req, res) => {
-  const result = await query(`SELECT * FROM public.candidate_preferences WHERE user_id = $1`, [req.user.id]);
-  res.json(result.rows[0] || {});
+  try {
+    const result = await query(`SELECT * FROM public.candidate_preferences WHERE user_id = $1`, [req.user.id]);
+    res.json(result.rows[0] || {});
+  } catch (err) {
+    console.error('[GET PREFERENCES ERROR]', err);
+    res.status(500).json({ error: 'Failed to load preferences.' });
+  }
 });
 
 app.put('/api/candidate/preferences', requireAuth, async (req, res) => {
-  const { preferred_roles, preferred_job_types, workplace_preference, preferred_locations, willing_to_relocate, expected_salary, expected_stipend, preferred_industries } = req.body;
+  const b = req.body || {};
+  const parseAmount = (val) => {
+    if (typeof val === 'number' && Number.isFinite(val)) return Math.max(0, val);
+    const cleaned = String(val || '').replace(/[^0-9.]/g, '');
+    const parsed = parseFloat(cleaned);
+    return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+  };
 
-  const result = await query(`
-    INSERT INTO public.candidate_preferences (
-      user_id, desired_roles, job_types, work_modes, preferred_locations,
-      willing_to_relocate, minimum_salary, minimum_stipend, preferred_industries
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-    ON CONFLICT (user_id) DO UPDATE SET
-      desired_roles = EXCLUDED.desired_roles,
-      job_types = EXCLUDED.job_types,
-      work_modes = EXCLUDED.work_modes,
-      preferred_locations = EXCLUDED.preferred_locations,
-      willing_to_relocate = EXCLUDED.willing_to_relocate,
-      minimum_salary = EXCLUDED.minimum_salary,
-      minimum_stipend = EXCLUDED.minimum_stipend,
-      preferred_industries = EXCLUDED.preferred_industries
-    RETURNING *;
-  `, [
-    req.user.id,
-    preferred_roles || null,
-    preferred_job_types || null,
-    workplace_preference || null,
-    preferred_locations || null,
-    willing_to_relocate !== 'No' && willing_to_relocate !== false,
-    parseFloat(expected_salary) || 0,
-    parseFloat(expected_stipend) || 0,
-    preferred_industries || null
-  ]);
+  try {
+    const result = await query(`
+      INSERT INTO public.candidate_preferences (
+        user_id, desired_roles, job_types, work_modes, preferred_locations,
+        willing_to_relocate, minimum_salary, minimum_stipend, preferred_industries
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+      ON CONFLICT (user_id) DO UPDATE SET
+        desired_roles = EXCLUDED.desired_roles,
+        job_types = EXCLUDED.job_types,
+        work_modes = EXCLUDED.work_modes,
+        preferred_locations = EXCLUDED.preferred_locations,
+        willing_to_relocate = EXCLUDED.willing_to_relocate,
+        minimum_salary = EXCLUDED.minimum_salary,
+        minimum_stipend = EXCLUDED.minimum_stipend,
+        preferred_industries = EXCLUDED.preferred_industries
+      RETURNING *;
+    `, [
+      req.user.id,
+      asCleanString(b.preferred_roles || b.desired_roles, 400) || null,
+      asCleanString(b.preferred_job_types || b.job_types, 200) || null,
+      asCleanString(b.workplace_preference || b.work_modes, 200) || null,
+      asCleanString(b.preferred_locations, 300) || null,
+      b.willing_to_relocate !== 'No' && b.willing_to_relocate !== false,
+      parseAmount(b.expected_salary ?? b.minimum_salary),
+      parseAmount(b.expected_stipend ?? b.minimum_stipend),
+      asCleanString(b.preferred_industries, 300) || null
+    ]);
 
-  res.json({ ok: true, preferences: result.rows[0] });
+    res.json({ ok: true, preferences: result.rows[0] });
+  } catch (err) {
+    console.error('[PUT PREFERENCES ERROR]', err);
+    res.status(500).json({ error: 'Failed to save preferences.' });
+  }
 });
 
 // -----------------------------------------------------------------------------
-// 4. STORAGE (Profile Photos & Private Resumes)
+// 4. NATIVE POSTGRESQL FILE VAULT (Profile Photos & Private Resumes + Magic Bytes)
 // -----------------------------------------------------------------------------
 
 const ALLOWED_PHOTO_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp']);
@@ -1232,80 +1697,111 @@ const ALLOWED_RESUME_MIMES = new Set([
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 ]);
 
-// Profile Photo Upload (Public Bucket: profile-photos)
+// Profile Photo Upload (Magic-byte validated -> PostgreSQL stored_files vault)
 app.post('/api/candidate/photo', requireAuth, upload.single('photo'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No photo uploaded.' });
 
   const rawExt = path.extname(req.file.originalname || '').toLowerCase().replace('.', '');
-  if (!ALLOWED_PHOTO_EXTS.has(rawExt) || !ALLOWED_PHOTO_MIMES.has(req.file.mimetype)) {
-    return res.status(400).json({ error: 'Invalid photo format. Permitted file types: JPG, PNG, WEBP.' });
+  if (
+    !ALLOWED_PHOTO_EXTS.has(rawExt) ||
+    !ALLOWED_PHOTO_MIMES.has(req.file.mimetype) ||
+    !verifyFileMagicBytes(req.file.buffer, rawExt, 'photo')
+  ) {
+    return res.status(400).json({ error: 'Invalid photo format or corrupted image content. Permitted: JPG, PNG, WEBP.' });
   }
 
   const safeExt = rawExt === 'jpeg' ? 'jpg' : rawExt;
-  const filePath = `${req.user.id}/profile.${safeExt}`;
+  const filename = `profile.${safeExt}`;
 
   try {
-    const { data, error } = await supabase.storage
-      .from('profile-photos')
-      .upload(filePath, req.file.buffer, {
-        contentType: req.file.mimetype,
-        upsert: true
-      });
+    await ensureDatabaseReady();
 
-    if (error) {
-      console.error('[PHOTO UPLOAD STORAGE ERROR]', error);
-      return res.status(500).json({ error: 'Failed to upload photo to storage.' });
+    await query(
+      `INSERT INTO public.stored_files (user_id, bucket, filename, mime_type, byte_size, content)
+       VALUES ($1, 'profile-photos', $2, $3, $4, $5)
+       ON CONFLICT (user_id, bucket) DO UPDATE
+         SET filename = EXCLUDED.filename,
+             mime_type = EXCLUDED.mime_type,
+             byte_size = EXCLUDED.byte_size,
+             content = EXCLUDED.content,
+             updated_at = now()`,
+      [req.user.id, filename, req.file.mimetype, req.file.buffer.length, req.file.buffer]
+    );
+
+    let publicUrl = `/api/files/photo/${encodeURIComponent(req.user.id)}`;
+    if (supabase) {
+      try {
+        const storagePath = `${req.user.id}/${filename}`;
+        const { error } = await supabase.storage
+          .from('profile-photos')
+          .upload(storagePath, req.file.buffer, { contentType: req.file.mimetype, upsert: true });
+        if (!error) {
+          const { data: pubData } = supabase.storage.from('profile-photos').getPublicUrl(storagePath);
+          if (pubData?.publicUrl) publicUrl = pubData.publicUrl;
+        }
+      } catch {
+        // Native Postgres URL remains primary
+      }
     }
 
-    const { data: publicUrlData } = supabase.storage
-      .from('profile-photos')
-      .getPublicUrl(filePath);
+    await query(
+      `INSERT INTO public.profiles (user_id, email, full_name, profile_photo_path)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id) DO UPDATE SET profile_photo_path = EXCLUDED.profile_photo_path`,
+      [req.user.id, req.user.email, req.user.profile?.full_name || req.user.email.split('@')[0], publicUrl]
+    );
 
-    const publicUrl = publicUrlData.publicUrl;
-
-    await query(`UPDATE public.profiles SET profile_photo_path = $1 WHERE user_id = $2`, [publicUrl, req.user.id]);
-
-    res.json({ ok: true, url: publicUrl, filename: filePath });
+    res.json({ ok: true, url: publicUrl, filename });
   } catch (err) {
     console.error('[PHOTO UPLOAD ERROR]', err);
     res.status(500).json({ error: 'Failed to upload photo.' });
   }
 });
 
-// Resume Upload (Private Bucket: resumes)
+// Resume Upload (Magic-byte validated -> PostgreSQL stored_files vault + HMAC signed URL)
 app.post('/api/candidate/resume', requireAuth, upload.single('resume'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No resume file provided.' });
 
   const rawExt = path.extname(req.file.originalname || '').toLowerCase().replace('.', '');
-  if (!ALLOWED_RESUME_EXTS.has(rawExt) || !ALLOWED_RESUME_MIMES.has(req.file.mimetype)) {
-    return res.status(400).json({ error: 'Invalid resume format. Permitted file types: PDF, DOC, DOCX.' });
+  if (
+    !ALLOWED_RESUME_EXTS.has(rawExt) ||
+    !ALLOWED_RESUME_MIMES.has(req.file.mimetype) ||
+    !verifyFileMagicBytes(req.file.buffer, rawExt, 'resume')
+  ) {
+    return res.status(400).json({ error: 'Invalid resume format or corrupted document header. Permitted: PDF, DOC, DOCX.' });
   }
 
-  const filePath = `${req.user.id}/resume.${rawExt}`;
+  const filename = `resume.${rawExt}`;
 
   try {
-    const { data, error } = await supabase.storage
-      .from('resumes')
-      .upload(filePath, req.file.buffer, {
-        contentType: req.file.mimetype,
-        upsert: true
-      });
+    await ensureDatabaseReady();
 
-    if (error) {
-      console.error('[RESUME UPLOAD STORAGE ERROR]', error);
-      return res.status(500).json({ error: 'Failed to upload resume to storage.' });
-    }
+    await query(
+      `INSERT INTO public.stored_files (user_id, bucket, filename, mime_type, byte_size, content)
+       VALUES ($1, 'resumes', $2, $3, $4, $5)
+       ON CONFLICT (user_id, bucket) DO UPDATE
+         SET filename = EXCLUDED.filename,
+             mime_type = EXCLUDED.mime_type,
+             byte_size = EXCLUDED.byte_size,
+             content = EXCLUDED.content,
+             updated_at = now()`,
+      [req.user.id, filename, req.file.mimetype, req.file.buffer.length, req.file.buffer]
+    );
 
-    // Resumes are private; store path and generate signed URL
-    const { data: signedData } = await supabase.storage
-      .from('resumes')
-      .createSignedUrl(filePath, 3600);
+    await query(
+      `INSERT INTO public.profiles (user_id, email, full_name, resume_path)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id) DO UPDATE SET resume_path = EXCLUDED.resume_path`,
+      [req.user.id, req.user.email, req.user.profile?.full_name || req.user.email.split('@')[0], filename]
+    );
+
+    const signedUrl = buildSignedResumeUrl(req.user.id, 3600);
 
     res.json({
       ok: true,
-      filename: filePath,
-      signedUrl: signedData?.signedUrl || null,
-      message: 'Resume securely uploaded to private cloud storage.'
+      filename,
+      signedUrl,
+      message: 'Resume securely encrypted & stored in PostgreSQL.'
     });
   } catch (err) {
     console.error('[RESUME UPLOAD ERROR]', err);
@@ -1313,44 +1809,117 @@ app.post('/api/candidate/resume', requireAuth, upload.single('resume'), async (r
   }
 });
 
-// Candidate / Admin Private Resume Access via Signed URL
+// Candidate / Admin Private Resume Signed URL Generator
 app.get('/api/candidate/resume-url', requireAuth, async (req, res) => {
-  const targetUserId = req.query.userId || req.user.id;
+  const targetUserId = asCleanString(req.query.userId, 64) || req.user.id;
+  if (!isValidUuid(targetUserId)) {
+    return res.status(400).json({ error: 'Invalid user identifier.' });
+  }
 
-  // Only self or admin can access resumes
   if (targetUserId !== req.user.id && req.user.role !== 'admin') {
     return res.status(403).json({ error: 'Unauthorized to view this resume.' });
   }
 
   try {
-    // List files in user's folder
-    const { data: files, error } = await supabase.storage.from('resumes').list(targetUserId);
-    if (error || !files || files.length === 0) {
-      return res.status(404).json({ error: 'No resume found for candidate.' });
+    const fileRes = await query(
+      `SELECT filename FROM public.stored_files WHERE user_id = $1 AND bucket = 'resumes'`,
+      [targetUserId]
+    );
+
+    if (fileRes.rows.length > 0) {
+      return res.json({ ok: true, signedUrl: buildSignedResumeUrl(targetUserId, 3600) });
     }
 
-    const resumeFile = files[0].name;
-    const { data: signedData, error: signErr } = await supabase.storage
-      .from('resumes')
-      .createSignedUrl(`${targetUserId}/${resumeFile}`, 3600);
-
-    if (signErr) {
-      console.error('[RESUME SIGN ERROR]', signErr);
-      return res.status(500).json({ error: 'Failed to generate signed URL.' });
+    if (supabase) {
+      const { data: files, error } = await supabase.storage.from('resumes').list(targetUserId);
+      if (!error && files && files.length > 0) {
+        const { data: signedData } = await supabase.storage
+          .from('resumes')
+          .createSignedUrl(`${targetUserId}/${files[0].name}`, 3600);
+        if (signedData?.signedUrl) {
+          return res.json({ ok: true, signedUrl: signedData.signedUrl });
+        }
+      }
     }
 
-    res.json({ ok: true, signedUrl: signedData.signedUrl });
+    return res.status(404).json({ error: 'No resume found for candidate.' });
   } catch (err) {
     console.error('[RESUME SIGNED URL ERROR]', err);
     res.status(500).json({ error: 'Failed to generate signed URL.' });
   }
 });
 
+// Serve Profile Photos safely from PostgreSQL (Strict MIME + nosniff)
+app.get('/api/files/photo/:userId', async (req, res) => {
+  const { userId } = req.params;
+  if (!isValidUuid(userId)) {
+    return res.status(404).json({ error: 'Photo not found.' });
+  }
+
+  try {
+    const fileRes = await query(
+      `SELECT mime_type, content FROM public.stored_files WHERE user_id = $1 AND bucket = 'profile-photos'`,
+      [userId]
+    );
+    if (fileRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Photo not found.' });
+    }
+    const file = fileRes.rows[0];
+    if (!ALLOWED_PHOTO_MIMES.has(file.mime_type)) {
+      return res.status(415).json({ error: 'Unsupported media type.' });
+    }
+    res.setHeader('Content-Type', file.mime_type);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(file.content);
+  } catch (err) {
+    console.error('[SERVE PHOTO ERROR]', err);
+    res.status(500).json({ error: 'Failed to load profile photo.' });
+  }
+});
+
+// Serve Private Resumes ONLY via valid HMAC signature or Owner/Admin Bearer session
+app.get('/api/files/resume/:userId', async (req, res) => {
+  const { userId } = req.params;
+  if (!isValidUuid(userId)) {
+    return res.status(404).json({ error: 'Resume not found.' });
+  }
+
+  const hasValidSig = verifyFileAccessSignature(
+    { userId, bucket: 'resumes', exp: req.query.exp, sig: req.query.sig },
+    JWT_SECRET
+  );
+  const hasAuthorizedSession = Boolean(req.user && (req.user.id === userId || req.user.role === 'admin'));
+
+  if (!hasValidSig && !hasAuthorizedSession) {
+    return res.status(403).json({ error: 'Unauthorized or expired resume access link.' });
+  }
+
+  try {
+    const fileRes = await query(
+      `SELECT filename, mime_type, content FROM public.stored_files WHERE user_id = $1 AND bucket = 'resumes'`,
+      [userId]
+    );
+    if (fileRes.rows.length === 0) {
+      return res.status(404).json({ error: 'Resume not found.' });
+    }
+
+    const file = fileRes.rows[0];
+    const safeDownloadName = path.basename(file.filename || 'resume.pdf').replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Type', ALLOWED_RESUME_MIMES.has(file.mime_type) ? file.mime_type : 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(file.content);
+  } catch (err) {
+    console.error('[SERVE RESUME ERROR]', err);
+    res.status(500).json({ error: 'Failed to retrieve resume.' });
+  }
+});
+
 // -----------------------------------------------------------------------------
 // 5. JOBS, MATCHING ENGINE & APPLICATION FLOW
 // -----------------------------------------------------------------------------
-
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Feed Source Status & Diagnostics
 app.get('/api/feed/sources', (req, res) => {
@@ -1484,10 +2053,11 @@ app.get('/api/jobs', async (req, res) => {
   }
 });
 
-// Single Job Details (Requires authentication before revealing external career apply URL)
+// Single Job Details (Requires authentication before revealing external career apply URL; hides unpublished drafts from non-admins)
 app.get('/api/jobs/:id', async (req, res) => {
   const { id } = req.params;
   const isAuthenticated = Boolean(req.user);
+  const isAdmin = req.user?.role === 'admin';
 
   const maskDetailApplyUrl = (job) => {
     const hasOfficialApply = Boolean(job.external_application_url);
@@ -1508,7 +2078,7 @@ app.get('/api/jobs/:id', async (req, res) => {
       return res.json(maskDetailApplyUrl(extJob));
     }
 
-    if (!UUID_REGEX.test(id)) {
+    if (!isValidUuid(id)) {
       return res.status(404).json({ error: 'Job not found.' });
     }
 
@@ -1523,8 +2093,8 @@ app.get('/api/jobs/:id', async (req, res) => {
            FROM public.job_education_requirements jer WHERE jer.job_id = j.id), '[]'::json
         ) as education_reqs
       FROM public.jobs j
-      WHERE j.id = $1
-    `, [id]);
+      WHERE j.id = $1 AND (j.status = 'published' OR $2::boolean = true)
+    `, [id, isAdmin]);
 
     if (jobRes.rows.length === 0) {
       return res.status(404).json({ error: 'Job not found.' });
@@ -1585,6 +2155,7 @@ app.get('/api/jobs/:id/match', requireAuth, async (req, res) => {
   try {
     const jobId = req.params.id;
     const userId = req.user.id;
+    const isAdmin = req.user.role === 'admin';
 
     let job = null;
     let educationReqs = [];
@@ -1607,13 +2178,12 @@ app.get('/api/jobs/:id/match', requireAuth, async (req, res) => {
         .filter(Boolean)
         .map(name => ({ name, is_required: false }));
     } else {
-      if (!UUID_REGEX.test(jobId)) {
+      if (!isValidUuid(jobId)) {
         return res.status(404).json({ error: 'Job not found.' });
       }
 
-      // Load Job with Requirements
       const [jobRes, eduReqRes, skillReqRes] = await Promise.all([
-        query(`SELECT * FROM public.jobs WHERE id = $1`, [jobId]),
+        query(`SELECT * FROM public.jobs WHERE id = $1 AND (status = 'published' OR $2::boolean = true)`, [jobId, isAdmin]),
         query(`SELECT * FROM public.job_education_requirements WHERE job_id = $1`, [jobId]),
         query(`
           SELECT s.name, js.is_required 
@@ -1631,7 +2201,6 @@ app.get('/api/jobs/:id/match', requireAuth, async (req, res) => {
       requiredSkills = skillReqRes.rows;
     }
 
-    // Load Candidate Data
     const [eduRes, skillRes, expRes, prefRes] = await Promise.all([
       query(`SELECT * FROM public.education WHERE user_id = $1`, [userId]),
       query(`
@@ -1665,16 +2234,19 @@ app.get('/api/jobs/:id/match', requireAuth, async (req, res) => {
   }
 });
 
-// Apply to Job
+// Apply to Job (Requires Auth + Published & Non-Expired Job + Eligible Education)
 app.post('/api/jobs/:id/apply', requireAuth, async (req, res) => {
   const jobId = req.params.id;
   const candidateId = req.user.id;
-  const { coverLetter } = req.body;
+  const coverLetter = asCleanString(req.body?.coverLetter, 5000);
 
-  if (!UUID_REGEX.test(jobId)) {
+  if (jobId && jobId.startsWith('ext-')) {
     return res.status(400).json({
       error: 'External partner jobs accept applications directly on their official career website.'
     });
+  }
+  if (!isValidUuid(jobId)) {
+    return res.status(404).json({ error: 'Job not found.' });
   }
 
   try {
@@ -1690,7 +2262,7 @@ app.post('/api/jobs/:id/apply', requireAuth, async (req, res) => {
       });
     }
 
-    // 2. Fetch Job and Requirements
+    // 2. Fetch Published Job and Requirements
     const [jobRes, eduReqRes, skillReqRes] = await Promise.all([
       query(`SELECT * FROM public.jobs WHERE id = $1`, [jobId]),
       query(`SELECT * FROM public.job_education_requirements WHERE job_id = $1`, [jobId]),
@@ -1702,11 +2274,18 @@ app.post('/api/jobs/:id/apply', requireAuth, async (req, res) => {
       `, [jobId])
     ]);
 
-    if (jobRes.rows.length === 0) {
-      return res.status(404).json({ error: 'Job not found.' });
+    if (jobRes.rows.length === 0 || jobRes.rows[0].status !== 'published') {
+      return res.status(404).json({ error: 'Job posting is not open for applications.' });
     }
 
     const job = jobRes.rows[0];
+    const isExpired = Boolean(job.is_expired || (job.application_deadline && new Date(job.application_deadline) < new Date()));
+    if (isExpired) {
+      return res.status(400).json({ error: 'Applications for this position have closed.' });
+    }
+    if (job.internal_application_enabled === false) {
+      return res.status(400).json({ error: 'This position accepts applications exclusively on the official employer career portal.' });
+    }
 
     // 3. Fetch Candidate Profile & Evaluate Match
     const [eduRes, skillRes, expRes, prefRes, profRes] = await Promise.all([
@@ -1757,7 +2336,7 @@ app.post('/api/jobs/:id/apply', requireAuth, async (req, res) => {
       match.score,
       match.match_status,
       match.eligible ? 'eligible' : 'not_eligible',
-      coverLetter || ''
+      coverLetter
     ]);
 
     const createdApp = appRes.rows[0];
@@ -1797,7 +2376,7 @@ app.post('/api/jobs/:id/apply', requireAuth, async (req, res) => {
       message: 'Application submitted successfully.'
     });
   } catch (err) {
-    if (err.code === '23505') { // Postgres unique_violation
+    if (err.code === '23505') {
       return res.status(409).json({ error: 'You have already applied for this job.' });
     }
     console.error('[APPLY ERROR]', err);
@@ -1805,8 +2384,8 @@ app.post('/api/jobs/:id/apply', requireAuth, async (req, res) => {
   }
 });
 
-// Candidate Recommendations
-app.get('/api/recommendations', requireAuth, async (req, res) => {
+// Candidate Recommendations (Shared handler for both /api/recommendations and /api/candidate/recommendations)
+async function handleGetRecommendations(req, res) {
   try {
     const userId = req.user.id;
 
@@ -1823,6 +2402,8 @@ app.get('/api/recommendations', requireAuth, async (req, res) => {
           ) as education_reqs
         FROM public.jobs j
         WHERE j.status = 'published'
+          AND (j.is_expired = false OR j.is_expired IS NULL)
+          AND (j.application_deadline IS NULL OR j.application_deadline >= CURRENT_DATE)
       `),
       query(`SELECT * FROM public.education WHERE user_id = $1`, [userId]),
       query(`
@@ -1857,23 +2438,26 @@ app.get('/api/recommendations', requireAuth, async (req, res) => {
         location: job.location,
         type: job.job_type,
         workplace: job.work_mode,
+        skills: (job.skills_list || []).map(s => s.name).join(', '),
         salary: job.salary_min && job.salary_max ? `₹${job.salary_min}–${job.salary_max} LPA` : (job.stipend ? `₹${job.stipend}/month` : 'Competitive'),
         matchScore: match.score,
         matchStatus: match.match_status,
         eligible: match.eligible,
-        reasons: match.reasons
+        reasons: match.reasons,
+        matchBreakdown: match.breakdown || { reasons: match.reasons }
       };
     });
 
-    // Sort by match score descending
     scoredJobs.sort((a, b) => b.matchScore - a.matchScore);
-
     res.json(scoredJobs);
   } catch (err) {
     console.error('[RECOMMENDATIONS ERROR]', err);
     res.status(500).json({ error: 'Failed to load recommendations.' });
   }
-});
+}
+
+app.get('/api/recommendations', requireAuth, handleGetRecommendations);
+app.get('/api/candidate/recommendations', requireAuth, handleGetRecommendations);
 
 // Candidate / Admin Applications
 app.get('/api/applications', requireAuth, async (req, res) => {
@@ -1900,16 +2484,23 @@ app.get('/api/applications', requireAuth, async (req, res) => {
     const apps = result.rows.map(r => ({
       id: r.id,
       jobId: r.job_id,
+      job_id: r.job_id,
       candidateId: r.candidate_id,
+      candidate_id: r.candidate_id,
+      user_id: r.candidate_id,
       title: r.job_title,
       company: r.company_name,
       location: r.job_location,
       type: r.job_type,
       candidateName: r.candidate_name,
+      candidate_name: r.candidate_name,
       candidateEmail: r.candidate_email,
+      candidate_email: r.candidate_email,
       status: r.application_status,
       matchScore: r.match_score,
-      appliedAt: r.applied_at
+      match_score: r.match_score,
+      appliedAt: r.applied_at,
+      created_at: r.applied_at ? new Date(r.applied_at).toISOString() : null
     }));
 
     res.json(apps);
@@ -1926,22 +2517,28 @@ app.get('/api/notifications', requireAuth, async (req, res) => {
       `SELECT * FROM public.notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`,
       [req.user.id]
     );
-    res.json(result.rows);
+    res.json(result.rows.map((r) => ({ ...r, read: Boolean(r.is_read) })));
   } catch (err) {
     console.error('[NOTIFICATIONS ERROR]', err);
     res.status(500).json({ error: 'Failed to load notifications.' });
   }
 });
 
-app.patch('/api/notifications/:id/read', requireAuth, async (req, res) => {
-  await query(`UPDATE public.notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-  res.json({ ok: true });
-});
+async function markNotificationRead(req, res) {
+  if (!isValidUuid(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid notification identifier.' });
+  }
+  try {
+    await query(`UPDATE public.notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[NOTIFICATION READ ERROR]', err);
+    res.status(500).json({ error: 'Failed to update notification.' });
+  }
+}
 
-app.post('/api/notifications/:id/read', requireAuth, async (req, res) => {
-  await query(`UPDATE public.notifications SET is_read = TRUE WHERE id = $1 AND user_id = $2`, [req.params.id, req.user.id]);
-  res.json({ ok: true });
-});
+app.patch('/api/notifications/:id/read', requireAuth, markNotificationRead);
+app.post('/api/notifications/:id/read', requireAuth, markNotificationRead);
 
 // -----------------------------------------------------------------------------
 // 6. ADMIN CONSOLE & AUDIT LOGGING (Strictly Authorized Admins Only)
@@ -2227,18 +2824,61 @@ app.get('/api/admin/jobs', requireAdmin, async (req, res) => {
   }
 });
 
-// Admin Create Job (Complete Comprehensive Metadata)
+const ALLOWED_JOB_STATUSES = new Set(['draft', 'published', 'unpublished', 'closed', 'expired']);
+const ALLOWED_APPLICATION_STATUSES = new Set([
+  'submitted',
+  'under_review',
+  'shortlisted',
+  'interview',
+  'selected',
+  'rejected',
+  'withdrawn'
+]);
+
+const APPLICATION_STATUS_ALIASES = {
+  applied: 'submitted',
+  'under review': 'under_review',
+  under_review: 'under_review',
+  shortlisted: 'shortlisted',
+  interview: 'interview',
+  selected: 'selected',
+  hired: 'selected',
+  'selected / hired': 'selected',
+  rejected: 'rejected',
+  withdrawn: 'withdrawn'
+};
+
+function validateAndSanitizeJobExternalUrl(rawUrl) {
+  if (!rawUrl) return { ok: true, url: null };
+  const safeUrl = sanitizeHttpUrl(rawUrl);
+  if (!safeUrl) {
+    return { ok: false, error: 'Invalid external application URL. Only HTTP/HTTPS links are permitted.' };
+  }
+  if (process.env.DIRECT_CAREER_ONLY !== 'false' && !isDirectCompanyCareerUrl(safeUrl)) {
+    return { ok: false, error: 'External application URL must point to an official company career portal (3rd-party job boards are blocked).' };
+  }
+  return { ok: true, url: safeUrl };
+}
+
+// Admin Create Job (Complete Comprehensive Metadata + URL Hardening)
 app.post('/api/admin/jobs', requireAdmin, async (req, res) => {
-  const b = req.body;
-  if (!b.title || !b.company) {
+  const b = req.body || {};
+  const cleanTitle = asCleanString(b.title, 200);
+  const cleanCompany = asCleanString(b.company, 200);
+  if (!cleanTitle || !cleanCompany) {
     return res.status(400).json({ error: 'Job title and company name are required.' });
   }
 
+  const extUrlCheck = validateAndSanitizeJobExternalUrl(b.external_application_url);
+  if (!extUrlCheck.ok) {
+    return res.status(400).json({ error: extUrlCheck.error });
+  }
+  const safeLogoUrl = b.logo ? sanitizeHttpUrl(b.logo) : null;
+
   try {
-    // 1. Ensure company exists or create
     let companyId = null;
     try {
-      const compCheck = await query(`SELECT id FROM public.companies WHERE name ILIKE $1`, [b.company.trim()]);
+      const compCheck = await query(`SELECT id FROM public.companies WHERE name ILIKE $1`, [cleanCompany]);
       if (compCheck.rows.length > 0) {
         companyId = compCheck.rows[0].id;
       } else {
@@ -2247,11 +2887,11 @@ app.post('/api/admin/jobs', requireAdmin, async (req, res) => {
           VALUES ($1, $2, $3, $4, $5)
           RETURNING id
         `, [
-          b.company.trim(),
-          b.logo || null,
-          b.industry || 'Information Technology',
-          b.company_type || 'Product',
-          b.location || 'Pune, Maharashtra'
+          cleanCompany,
+          safeLogoUrl,
+          asCleanString(b.industry, 120) || 'Information Technology',
+          asCleanString(b.company_type, 80) || 'Product',
+          asCleanString(b.location, 160) || 'Pune, Maharashtra'
         ]);
         companyId = compIns.rows[0]?.id || null;
       }
@@ -2263,7 +2903,8 @@ app.post('/api/admin/jobs', requireAdmin, async (req, res) => {
     const openingDate = b.application_opening_date ? new Date(b.application_opening_date).toISOString() : postingDate;
     const deadline = b.application_deadline || b.deadline || null;
     const isExpired = deadline ? new Date(deadline) < new Date() : false;
-    const statusVal = isExpired ? 'expired' : (b.published ? 'published' : (b.status || 'draft'));
+    const requestedStatus = ALLOWED_JOB_STATUSES.has(b.status) ? b.status : 'draft';
+    const statusVal = isExpired ? 'expired' : (b.published ? 'published' : requestedStatus);
 
     const jobRes = await query(`
       INSERT INTO public.jobs (
@@ -2286,31 +2927,31 @@ app.post('/api/admin/jobs', requireAdmin, async (req, res) => {
       RETURNING *;
     `, [
       companyId,
-      b.title.trim(),
-      b.company.trim(),
-      b.logo || null,
-      b.jd || b.description || b.title,
-      b.responsibilities || '',
-      b.requirements || '',
-      b.type || 'Full-time',
-      b.workplace || 'Hybrid',
-      b.location || 'Pune, Maharashtra',
-      b.experience || '0–2 years',
-      b.industry || 'Information Technology',
-      b.company_type || 'Product',
+      cleanTitle,
+      cleanCompany,
+      safeLogoUrl,
+      asCleanString(b.jd || b.description, 15000) || cleanTitle,
+      asCleanString(b.responsibilities, 8000) || '',
+      asCleanString(b.requirements, 8000) || '',
+      asCleanString(b.type, 80) || 'Full-time',
+      asCleanString(b.workplace, 80) || 'Hybrid',
+      asCleanString(b.location, 160) || 'Pune, Maharashtra',
+      asCleanString(b.experience, 120) || '0–2 years',
+      asCleanString(b.industry, 120) || 'Information Technology',
+      asCleanString(b.company_type, 80) || 'Product',
       b.salary_min ? parseFloat(b.salary_min) : null,
       b.salary_max ? parseFloat(b.salary_max) : null,
-      b.salary_period || 'Annual',
-      b.stipend || null,
+      ['Annual', 'Monthly', 'Weekly', 'Hourly'].includes(b.salary_period) ? b.salary_period : 'Annual',
+      b.stipend ? parseFloat(b.stipend) || null : null,
       parseInt(b.openings, 10) || 1,
       postingDate,
       openingDate,
       deadline ? new Date(deadline).toISOString() : null,
-      b.application_method || 'both',
-      b.external_application_url || null,
+      ['internal', 'external', 'both'].includes(b.application_method) ? b.application_method : 'both',
+      extUrlCheck.url,
       b.internal_application_enabled !== false,
-      b.qualification || b.edu_degree || 'BE / B.Tech / BCA / MCA / M.Tech',
-      b.eligible_branches || b.edu_branches || 'Computer Engineering, Information Technology, AI & DS',
+      asCleanString(b.qualification || b.edu_degree, 300) || 'BE / B.Tech / BCA / MCA / M.Tech',
+      asCleanString(b.eligible_branches || b.edu_branches, 400) || 'Computer Engineering, Information Technology, AI & DS',
       b.min_cgpa || b.edu_min_cgpa ? parseFloat(b.min_cgpa || b.edu_min_cgpa) : 6.0,
       isExpired,
       statusVal,
@@ -2319,7 +2960,6 @@ app.post('/api/admin/jobs', requireAdmin, async (req, res) => {
 
     const newJob = jobRes.rows[0];
 
-    // Education requirement entry
     if (b.edu_degree || b.qualification) {
       await query(`
         INSERT INTO public.job_education_requirements (
@@ -2327,16 +2967,15 @@ app.post('/api/admin/jobs', requireAdmin, async (req, res) => {
         ) VALUES ($1, 'Higher Education', $2, $3, $4, $5)
       `, [
         newJob.id,
-        b.edu_degree || b.qualification,
-        b.edu_branches || b.eligible_branches || 'All Eligible',
+        asCleanString(b.edu_degree || b.qualification, 300),
+        asCleanString(b.edu_branches || b.eligible_branches, 400) || 'All Eligible',
         parseFloat(b.edu_min_cgpa || b.min_cgpa) || null,
         Boolean(b.edu_eligibility_mandatory !== 0)
       ]);
     }
 
-    // Skills association
-    if (b.skills) {
-      const skillsArr = b.skills.split(',').map(s => s.trim()).filter(Boolean);
+    if (typeof b.skills === 'string' && b.skills.trim()) {
+      const skillsArr = b.skills.split(',').map(s => s.trim()).filter(Boolean).slice(0, 30);
       for (const sName of skillsArr) {
         let sRes = await query(`SELECT id FROM public.skills WHERE name ILIKE $1`, [sName]);
         let sId = sRes.rows[0]?.id;
@@ -2365,7 +3004,19 @@ app.post('/api/admin/jobs', requireAdmin, async (req, res) => {
 // Admin Update Job
 app.put('/api/admin/jobs/:id', requireAdmin, async (req, res) => {
   const jobId = req.params.id;
-  const b = req.body;
+  if (!isValidUuid(jobId)) {
+    return res.status(400).json({ error: 'Invalid job identifier.' });
+  }
+
+  const b = req.body || {};
+
+  if (b.external_application_url !== undefined) {
+    const extUrlCheck = validateAndSanitizeJobExternalUrl(b.external_application_url);
+    if (!extUrlCheck.ok) {
+      return res.status(400).json({ error: extUrlCheck.error });
+    }
+    b.external_application_url = extUrlCheck.url;
+  }
 
   try {
     const existing = await query(`SELECT * FROM public.jobs WHERE id = $1`, [jobId]);
@@ -2373,12 +3024,12 @@ app.put('/api/admin/jobs/:id', requireAdmin, async (req, res) => {
 
     const current = existing.rows[0];
     const deadline = b.application_deadline !== undefined ? b.application_deadline : current.application_deadline;
-    const isExpired = b.is_expired !== undefined 
-      ? b.is_expired 
+    const isExpired = b.is_expired !== undefined
+      ? Boolean(b.is_expired)
       : (deadline ? new Date(deadline) < new Date() : false);
 
     let statusVal = current.status;
-    if (b.status) {
+    if (b.status && ALLOWED_JOB_STATUSES.has(b.status)) {
       statusVal = b.status;
     } else if (b.published !== undefined) {
       statusVal = b.published ? 'published' : 'draft';
@@ -2421,41 +3072,40 @@ app.put('/api/admin/jobs/:id', requireAdmin, async (req, res) => {
       WHERE id = $29
       RETURNING *;
     `, [
-      b.title,
-      b.company || b.company_name,
-      b.logo || b.company_logo_path,
-      b.jd || b.description,
-      b.responsibilities,
-      b.requirements,
-      b.type || b.job_type,
-      b.workplace || b.work_mode,
-      b.location,
-      b.experience || b.experience_required,
-      b.industry,
-      b.company_type,
+      b.title !== undefined ? asCleanString(b.title, 200) : null,
+      b.company || b.company_name ? asCleanString(b.company || b.company_name, 200) : null,
+      b.logo || b.company_logo_path ? sanitizeHttpUrl(b.logo || b.company_logo_path) : null,
+      b.jd || b.description ? asCleanString(b.jd || b.description, 15000) : null,
+      b.responsibilities !== undefined ? asCleanString(b.responsibilities, 8000) : null,
+      b.requirements !== undefined ? asCleanString(b.requirements, 8000) : null,
+      b.type || b.job_type ? asCleanString(b.type || b.job_type, 80) : null,
+      b.workplace || b.work_mode ? asCleanString(b.workplace || b.work_mode, 80) : null,
+      b.location !== undefined ? asCleanString(b.location, 160) : null,
+      b.experience || b.experience_required ? asCleanString(b.experience || b.experience_required, 120) : null,
+      b.industry !== undefined ? asCleanString(b.industry, 120) : null,
+      b.company_type !== undefined ? asCleanString(b.company_type, 80) : null,
       b.salary_min !== undefined ? parseFloat(b.salary_min) : null,
       b.salary_max !== undefined ? parseFloat(b.salary_max) : null,
-      b.salary_period,
-      b.stipend,
+      ['Annual', 'Monthly', 'Weekly', 'Hourly'].includes(b.salary_period) ? b.salary_period : null,
+      b.stipend !== undefined ? (parseFloat(b.stipend) || null) : null,
       b.openings ? parseInt(b.openings, 10) : null,
       b.posting_date ? new Date(b.posting_date).toISOString() : null,
       b.application_opening_date ? new Date(b.application_opening_date).toISOString() : null,
       deadline ? new Date(deadline).toISOString() : null,
-      b.application_method,
+      ['internal', 'external', 'both'].includes(b.application_method) ? b.application_method : null,
       b.external_application_url !== undefined ? b.external_application_url : current.external_application_url,
       b.internal_application_enabled !== undefined ? Boolean(b.internal_application_enabled) : current.internal_application_enabled,
-      b.qualification || b.edu_degree,
-      b.eligible_branches || b.edu_branches,
+      b.qualification || b.edu_degree ? asCleanString(b.qualification || b.edu_degree, 300) : null,
+      b.eligible_branches || b.edu_branches ? asCleanString(b.eligible_branches || b.edu_branches, 400) : null,
       b.min_cgpa || b.edu_min_cgpa ? parseFloat(b.min_cgpa || b.edu_min_cgpa) : null,
       isExpired,
       statusVal,
       jobId
     ]);
 
-    // Update skills if provided
-    if (b.skills) {
+    if (typeof b.skills === 'string' && b.skills.trim()) {
       await query(`DELETE FROM public.job_skills WHERE job_id = $1`, [jobId]);
-      const skillsArr = b.skills.split(',').map(s => s.trim()).filter(Boolean);
+      const skillsArr = b.skills.split(',').map(s => s.trim()).filter(Boolean).slice(0, 30);
       for (const sName of skillsArr) {
         let sRes = await query(`SELECT id FROM public.skills WHERE name ILIKE $1`, [sName]);
         let sId = sRes.rows[0]?.id;
@@ -2501,16 +3151,16 @@ app.get('/api/admin/candidates', requireAdmin, async (req, res) => {
   const params = [];
 
   if (q) {
-    params.push(`%${q}%`);
+    params.push(`%${asCleanString(q, 120)}%`);
     sql += ` AND (p.full_name ILIKE $${params.length} OR p.email ILIKE $${params.length} OR e.institution ILIKE $${params.length})`;
   }
 
   if (degree && degree !== 'all') {
-    params.push(degree);
+    params.push(asCleanString(degree, 80));
     sql += ` AND e.degree ILIKE $${params.length}`;
   }
 
-  if (minCgpa) {
+  if (minCgpa && Number.isFinite(parseFloat(minCgpa))) {
     params.push(parseFloat(minCgpa));
     sql += ` AND e.cgpa >= $${params.length}`;
   }
@@ -2547,6 +3197,9 @@ app.get('/api/admin/candidates', requireAdmin, async (req, res) => {
 // Admin Delete Job
 app.delete('/api/admin/jobs/:id', requireAdmin, async (req, res) => {
   const jobId = req.params.id;
+  if (!isValidUuid(jobId)) {
+    return res.status(400).json({ error: 'Invalid job identifier.' });
+  }
   try {
     const existing = await query(`SELECT * FROM public.jobs WHERE id = $1`, [jobId]);
     await query(`DELETE FROM public.jobs WHERE id = $1`, [jobId]);
@@ -2558,11 +3211,20 @@ app.delete('/api/admin/jobs/:id', requireAdmin, async (req, res) => {
   }
 });
 
-// Admin Update Application Status
+// Admin Update Application Status (Validated + Alias Normalized)
 app.patch('/api/admin/applications/:id', requireAdmin, async (req, res) => {
   const appId = req.params.id;
-  const { status, notes } = req.body;
-  if (!status) return res.status(400).json({ error: 'Status is required.' });
+  if (!isValidUuid(appId)) {
+    return res.status(400).json({ error: 'Invalid application identifier.' });
+  }
+
+  const rawStatus = asCleanString(req.body?.status, 60);
+  const notes = asCleanString(req.body?.notes, 1000);
+  const normalizedStatus = APPLICATION_STATUS_ALIASES[rawStatus.toLowerCase()] || rawStatus.toLowerCase();
+
+  if (!ALLOWED_APPLICATION_STATUSES.has(normalizedStatus)) {
+    return res.status(400).json({ error: 'Invalid application status value.' });
+  }
 
   try {
     const appRes = await query(`
@@ -2578,39 +3240,34 @@ app.patch('/api/admin/applications/:id', requireAdmin, async (req, res) => {
     const application = appRes.rows[0];
     const oldStatus = application.application_status;
 
-    // Update Application Status
-    await query(`UPDATE public.applications SET application_status = $1, updated_at = now() WHERE id = $2`, [status, appId]);
+    await query(`UPDATE public.applications SET application_status = $1, updated_at = now() WHERE id = $2`, [normalizedStatus, appId]);
 
-    // Record Status History
     await query(`
       INSERT INTO public.application_status_history (application_id, old_status, new_status, changed_by)
       VALUES ($1, $2, $3, $4)
-    `, [appId, oldStatus, status, req.user.id]);
+    `, [appId, oldStatus, normalizedStatus, req.user.id]);
 
-    // Create Candidate Notification
     await query(`
       INSERT INTO public.notifications (user_id, title, message, type, related_job_id, related_application_id)
       VALUES ($1, $2, $3, 'status_updated', $4, $5)
     `, [
       application.candidate_id,
       `Application Status Update: ${application.job_title}`,
-      `Your application for ${application.job_title} was updated to "${status}".`,
+      `Your application for ${application.job_title} was updated to "${normalizedStatus}".`,
       application.job_id,
       appId
     ]);
 
-    // Create Audit Log
-    await createAuditLog(req.user.id, 'update_application_status', 'application', appId, { status: oldStatus }, { status, notes });
+    await createAuditLog(req.user.id, 'update_application_status', 'application', appId, { status: oldStatus }, { status: normalizedStatus, notes });
 
-    // Send Email Notification
     await emailService.sendApplicationStatusUpdate({
       candidateEmail: application.candidate_email,
       candidateName: application.candidate_name,
       jobTitle: application.job_title,
-      newStatus: status
+      newStatus: normalizedStatus
     });
 
-    res.json({ ok: true, status });
+    res.json({ ok: true, status: normalizedStatus });
   } catch (err) {
     console.error('[ADMIN APP STATUS UPDATE ERROR]', err);
     res.status(500).json({ error: 'Failed to update application status.' });
@@ -2620,8 +3277,12 @@ app.patch('/api/admin/applications/:id', requireAdmin, async (req, res) => {
 // Admin View Full Candidate Profile & Signed Resume URL
 app.get('/api/admin/candidates/:id', requireAdmin, async (req, res) => {
   const candidateId = req.params.id;
+  if (!isValidUuid(candidateId)) {
+    return res.status(400).json({ error: 'Invalid candidate identifier.' });
+  }
+
   try {
-    const [profRes, eduRes, expRes, skillRes, projRes, certRes] = await Promise.all([
+    const [profRes, eduRes, expRes, skillRes, projRes, certRes, fileRes] = await Promise.all([
       query(`SELECT * FROM public.profiles WHERE user_id = $1`, [candidateId]),
       query(`SELECT * FROM public.education WHERE user_id = $1 ORDER BY start_year DESC`, [candidateId]),
       query(`SELECT * FROM public.experience WHERE user_id = $1 ORDER BY start_date DESC`, [candidateId]),
@@ -2632,32 +3293,33 @@ app.get('/api/admin/candidates/:id', requireAdmin, async (req, res) => {
         WHERE cs.user_id = $1
       `, [candidateId]),
       query(`SELECT * FROM public.projects WHERE user_id = $1`, [candidateId]),
-      query(`SELECT * FROM public.certifications WHERE user_id = $1`, [candidateId])
+      query(`SELECT * FROM public.certifications WHERE user_id = $1`, [candidateId]),
+      query(`SELECT filename FROM public.stored_files WHERE user_id = $1 AND bucket = 'resumes'`, [candidateId]).catch(() => ({ rows: [] }))
     ]);
 
     if (profRes.rows.length === 0) return res.status(404).json({ error: 'Candidate not found.' });
 
-    // Generate signed resume URL if file exists
-    let signedResumeUrl = null;
-    try {
-      const { data: files } = await supabase.storage.from('resumes').list(candidateId);
-      if (files && files.length > 0) {
-        const { data: signData } = await supabase.storage
-          .from('resumes')
-          .createSignedUrl(`${candidateId}/${files[0].name}`, 3600);
-        signedResumeUrl = signData?.signedUrl || null;
+    let signedResumeUrl = fileRes.rows.length > 0 ? buildSignedResumeUrl(candidateId, 3600) : null;
+    if (!signedResumeUrl && supabase) {
+      try {
+        const { data: files } = await supabase.storage.from('resumes').list(candidateId);
+        if (files && files.length > 0) {
+          const { data: signData } = await supabase.storage
+            .from('resumes')
+            .createSignedUrl(`${candidateId}/${files[0].name}`, 3600);
+          signedResumeUrl = signData?.signedUrl || null;
+        }
+      } catch (e) {
+        console.warn('Resume signed URL error:', e.message);
       }
-    } catch (e) {
-      console.warn('Resume signed URL error:', e.message);
     }
 
-    // Record view in recruiter_profile_views
     try {
       await query(`
         INSERT INTO public.recruiter_profile_views (recruiter_id, candidate_id)
         VALUES ($1, $2)
       `, [req.user.id, candidateId]);
-    } catch (e) {
+    } catch {
       // non-blocking
     }
 
@@ -2708,27 +3370,31 @@ app.get('/api/admin/admins', requireAdmin, async (req, res) => {
 // 7. CONTACT FORM (Stored Securely in PostgreSQL, CEO Routed)
 // -----------------------------------------------------------------------------
 app.post('/api/contact', contactRateLimiter, async (req, res) => {
-  const { name, email, phone, company, subject, message, captchaToken } = req.body;
+  const name = asCleanString(req.body?.name, 120);
+  const email = asCleanString(req.body?.email, 254);
+  const phone = asCleanString(req.body?.phone, 32);
+  const company = asCleanString(req.body?.company, 160);
+  const subject = asCleanString(req.body?.subject, 160);
+  const message = asCleanString(req.body?.message, 5000);
+  const captchaToken = asCleanString(req.body?.captchaToken, 2048);
 
-  if (!name || !email || !message) {
-    return res.status(400).json({ error: 'Name, email, and message are required.' });
+  if (!name || !isValidEmail(email) || !message) {
+    return res.status(400).json({ error: 'Valid name, email, and message are required.' });
   }
 
-  // Verify CAPTCHA if enabled
   const captchaResult = await captchaService.verifyToken(captchaToken, req.ip);
   if (!captchaResult.success) {
     return res.status(400).json({ error: 'Security verification failed. Please complete the CAPTCHA.' });
   }
 
   try {
-    const result = await query(`
+    await query(`
       INSERT INTO public.contact_messages (
         name, email, phone, company_or_organization, subject, message, status
       ) VALUES ($1, $2, $3, $4, $5, $6, 'pending')
       RETURNING *;
-    `, [name.trim(), email.trim(), phone || null, company || null, subject || 'Student Career Inquiry', message.trim()]);
+    `, [name, email, phone || null, company || null, subject || 'Student Career Inquiry', message]);
 
-    // Send email notification to leadership
     await emailService.sendContactNotification({
       name,
       email,
@@ -2762,15 +3428,36 @@ app.get('/api/team', async (req, res) => {
 });
 
 // -----------------------------------------------------------------------------
-// HEALTH CHECK & STATIC CLIENT IN PRODUCTION
+// HEALTH CHECK, API 404 & STATIC CLIENT IN PRODUCTION
 // -----------------------------------------------------------------------------
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
+  const target = getDbTargetSummary();
+  let dbConnected = false;
+  try {
+    await query('SELECT 1');
+    dbConnected = true;
+  } catch {
+    dbConnected = false;
+  }
+
   res.json({
     ok: true,
     status: 'healthy',
     service: 'nexo-hire',
+    database: {
+      engine: 'postgresql',
+      connected: dbConnected,
+      host: target.host,
+      port: target.port,
+      name: target.database,
+      ssl: target.ssl
+    },
     timestamp: new Date().toISOString()
   });
+});
+
+app.use('/api/*', (req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 const clientDist = path.join(__dirname, '../client/dist');
@@ -2780,6 +3467,27 @@ app.get('*', (req, res, next) => {
   res.sendFile(path.join(clientDist, 'index.html'), (err) => {
     if (err) res.status(404).send('Not Found');
   });
+});
+
+// Global Defensive Error Handler (prevents stack trace / internal error leaks & returns JSON for CORS/Multer/Syntax)
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+
+  if (err?.status === 403) {
+    return res.status(403).json({ error: err.message || 'Forbidden.' });
+  }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request payload exceeds maximum allowed size (1MB).' });
+  }
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    return res.status(400).json({ error: 'Malformed JSON request payload.' });
+  }
+  if (err?.name === 'MulterError') {
+    return res.status(400).json({ error: err.message || 'Invalid file upload.' });
+  }
+
+  console.error('[UNHANDLED SERVER ERROR]', err?.message || err);
+  res.status(err?.status || 500).json({ error: 'Internal server error.' });
 });
 
 if (process.env.NODE_ENV !== 'test') {

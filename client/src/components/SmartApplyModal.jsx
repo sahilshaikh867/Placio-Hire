@@ -166,7 +166,7 @@ export default function SmartApplyModal({ job, user, onClose, onAppliedSuccess }
             <div className="resume-attach-notice">
               <FileText size={16} />
               <div>
-                <span>Attached Resume: <b>{user?.resume || 'No resume uploaded'}</b></span>
+                <span>Attached Resume: <b>{user?.resumeFilename || (user?.resume ? 'Verified Resume Attached' : 'No resume uploaded')}</b></span>
                 {!user?.resume && (
                   <p style={{ color: '#dc2626', margin: '4px 0 0' }}>
                     Please upload a resume in the Candidate Wizard before applying.

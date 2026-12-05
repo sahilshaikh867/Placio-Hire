@@ -147,15 +147,16 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
       setProjectsList(data.projects || []);
       setCertificationsList(data.certifications || []);
       if (data.preferences && Object.keys(data.preferences).length > 0) {
+        const pref = data.preferences;
         setPreferences({
-          preferred_roles: data.preferences.preferred_roles || 'Full Stack Developer',
-          preferred_job_types: data.preferences.preferred_job_types || 'Full-time, Internship',
-          workplace_preference: data.preferences.workplace_preference || 'Hybrid',
-          preferred_locations: data.preferences.preferred_locations || 'Pune, Remote',
-          willing_to_relocate: data.preferences.willing_to_relocate || 'Yes',
-          expected_salary: data.preferences.expected_salary || '',
-          expected_stipend: data.preferences.expected_stipend || '',
-          preferred_industries: data.preferences.preferred_industries || 'IT, SaaS'
+          preferred_roles: pref.preferred_roles || pref.desired_roles || 'Full Stack Developer',
+          preferred_job_types: pref.preferred_job_types || pref.job_types || 'Full-time, Internship',
+          workplace_preference: pref.workplace_preference || pref.work_modes || 'Hybrid',
+          preferred_locations: pref.preferred_locations || 'Pune, Remote',
+          willing_to_relocate: pref.willing_to_relocate === false ? 'No' : (pref.willing_to_relocate || 'Yes'),
+          expected_salary: pref.expected_salary ?? pref.minimum_salary ?? '',
+          expected_stipend: pref.expected_stipend ?? pref.minimum_stipend ?? '',
+          preferred_industries: pref.preferred_industries || 'IT, SaaS'
         });
       }
     } catch (err) {
@@ -174,8 +175,9 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
   const handleSavePersonal = async () => {
     setSaving(true);
     try {
-      const updated = await candidateService.updateProfile(personal);
-      notifyUpdate(updated);
+      await candidateService.updateProfile(personal);
+      const refreshed = await candidateService.getProfile();
+      notifyUpdate(refreshed);
       setStep(2);
     } catch (e) {
       alert(e.message);
@@ -189,7 +191,8 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
     e.preventDefault();
     if (!newEdu.institution || !newEdu.degree) return;
     try {
-      const item = await candidateService.addEducation(newEdu);
+      const res = await candidateService.addEducation(newEdu);
+      const item = res?.item || res;
       setEducationList([item, ...educationList]);
       setNewEdu({
         degree: 'BE/BTech',
@@ -213,7 +216,8 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
     e.preventDefault();
     if (!newExp.company || !newExp.title) return;
     try {
-      const item = await candidateService.addExperience(newExp);
+      const res = await candidateService.addExperience(newExp);
+      const item = res?.item || res;
       setExperienceList([item, ...experienceList]);
       setNewExp({
         company: '',
@@ -238,8 +242,12 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
     e.preventDefault();
     if (!newSkill.skill_name) return;
     try {
-      const item = await candidateService.addSkill(newSkill);
-      setSkillsList([...skillsList, item]);
+      const res = await candidateService.addSkill(newSkill);
+      const item = res?.item || res;
+      setSkillsList((prev) => {
+        const filtered = prev.filter((s) => s.id !== item.id);
+        return [...filtered, item];
+      });
       setNewSkill({
         skill_name: '',
         category: 'Programming',
@@ -258,7 +266,8 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
     e.preventDefault();
     if (!newProj.title) return;
     try {
-      const item = await candidateService.addProject(newProj);
+      const res = await candidateService.addProject(newProj);
+      const item = res?.item || res;
       setProjectsList([...projectsList, item]);
       setNewProj({
         title: '',
@@ -282,7 +291,8 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
     e.preventDefault();
     if (!newCert.name || !newCert.issuer) return;
     try {
-      const item = await candidateService.addCertification(newCert);
+      const res = await candidateService.addCertification(newCert);
+      const item = res?.item || res;
       setCertificationsList([...certificationsList, item]);
       setNewCert({
         name: '',
@@ -613,9 +623,11 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
                 educationList.map((edu) => (
                   <div className="record-item" key={edu.id}>
                     <div>
-                      <b>{edu.degree} — {edu.field_branch}</b>
+                      <b>{edu.degree} — {edu.branch || edu.field_branch}</b>
                       <span>{edu.institution} ({edu.university}) · Class of {edu.end_year}</span>
-                      <small className="badge-tag">{edu.score} {edu.score_type}</small>
+                      <small className="badge-tag">
+                        {edu.cgpa ?? edu.percentage ?? edu.score} {edu.cgpa ? 'CGPA' : edu.percentage ? '%' : (edu.score_type || '')}
+                      </small>
                     </div>
                     <button
                       className="icon-btn danger"
@@ -728,8 +740,8 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
                 experienceList.map((exp) => (
                   <div className="record-item" key={exp.id}>
                     <div>
-                      <b>{exp.title} at {exp.company}</b>
-                      <span>{exp.employment_type} · {exp.technologies}</span>
+                      <b>{exp.job_title || exp.title} at {exp.company_name || exp.company}</b>
+                      <span>{exp.employment_type} · {exp.location || exp.technologies}</span>
                     </div>
                     <button
                       className="icon-btn danger"
@@ -929,7 +941,7 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
               {projectsList.map((pr) => (
                 <div className="record-item" key={pr.id}>
                   <div>
-                    <b>{pr.title}</b>
+                    <b>{pr.project_name || pr.title}</b>
                     <span>{pr.technologies} · {pr.role}</span>
                   </div>
                   <button
@@ -1004,7 +1016,7 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
               {certificationsList.map((c) => (
                 <div className="record-item" key={c.id}>
                   <div>
-                    <b>{c.name}</b>
+                    <b>{c.certificate_name || c.name}</b>
                     <span>{c.issuer}</span>
                   </div>
                   <button
@@ -1144,9 +1156,9 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
                 <p>Upload your latest professional resume (Max 10MB)</p>
                 {profile.resume ? (
                   <div className="file-active-badge">
-                    <CheckCircle color="#16a34a" size={16} /> Current Resume: <b>{profile.resume}</b>
-                    <a href={`/uploads/${profile.resume}`} target="_blank" rel="noreferrer" className="view-link">
-                      View File
+                    <CheckCircle color="#16a34a" size={16} /> Current Resume: <b>{profile.resumeFilename || 'Verified Resume'}</b>
+                    <a href={profile.resume} target="_blank" rel="noopener noreferrer" className="view-link">
+                      Download File
                     </a>
                   </div>
                 ) : (
@@ -1169,10 +1181,10 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
               <div className="upload-box-card">
                 <h4><User size={18} /> Profile Photo</h4>
                 <p>Upload a clean, professional headshot (JPG, PNG, WebP)</p>
-                {profile.profile_photo ? (
+                {(profile.profile_photo || profile.profilePhoto) ? (
                   <div className="photo-preview-wrap">
                     <img
-                      src={`/uploads/${profile.profile_photo}`}
+                      src={profile.profile_photo || profile.profilePhoto}
                       alt="Profile"
                       className="preview-avatar"
                     />
@@ -1227,7 +1239,7 @@ export default function CandidateWizard({ initialUser, onUpdateProfile }) {
                 <b>Graduation &amp; Education</b>
                 {educationList.length > 0 ? (
                   educationList.map((e) => (
-                    <p key={e.id}>{e.degree} in {e.field_branch} ({e.score} {e.score_type})</p>
+                    <p key={e.id}>{e.degree} in {e.branch || e.field_branch} ({e.cgpa ?? e.percentage ?? e.score} {e.cgpa ? 'CGPA' : e.percentage ? '%' : (e.score_type || '')})</p>
                   ))
                 ) : (
                   <p className="muted">No education record.</p>

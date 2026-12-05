@@ -72,37 +72,36 @@ export const authService = {
     return request('/me');
   },
 
-  // Request Password Reset via Supabase Auth
+  // Request Password Reset via Nexo-Hire PostgreSQL Backend
   async requestPasswordReset(email) {
     if (!email || !email.includes('@')) {
       throw new Error('Please provide a valid email address.');
     }
     const cleanEmail = email.trim().toLowerCase();
-    const redirectUrl = `${window.location.origin}/#/reset-password`;
-
-    if (supabase) {
-      const { error } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-        redirectTo: redirectUrl
-      });
-      if (error) {
-        console.warn('[AUTH RECOVERY]', error.message);
-        if (error.status === 429 || error.message.toLowerCase().includes('rate limit') || error.message.toLowerCase().includes('wait')) {
-          throw new Error('Too many requests. Please wait before requesting another recovery email.');
-        }
-      }
-    }
-
-    // Generic response to prevent account enumeration
-    return {
-      ok: true,
-      message: 'If an account exists with this email address, you will receive password recovery instructions shortly.'
-    };
+    return request('/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: cleanEmail })
+    });
   },
 
-  // Update Password for an active recovery session
-  async updatePassword(newPassword) {
+  // Pre-validate PostgreSQL password recovery token before showing reset form
+  async verifyResetToken(token) {
+    if (!token) {
+      throw new Error('Missing password recovery token.');
+    }
+    return request(`/auth/reset-password/verify?token=${encodeURIComponent(token)}`);
+  },
+
+  // Update Password using single-use PostgreSQL recovery token (with optional Supabase fallback)
+  async updatePassword(newPassword, recoveryToken = '') {
+    if (recoveryToken) {
+      return request('/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({ token: recoveryToken, password: newPassword })
+      });
+    }
     if (!supabase) {
-      throw new Error('Authentication service is currently unavailable.');
+      throw new Error('Invalid or expired password recovery session.');
     }
     const { data, error } = await supabase.auth.updateUser({
       password: newPassword
@@ -113,15 +112,29 @@ export const authService = {
     return data;
   },
 
-  // Get current session for recovery verification
+  // Extract token or explicit Supabase recovery indicator
   async getRecoverySession() {
-    if (!supabase) return null;
+    const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : '';
+    const hashParams = new URLSearchParams(hashQuery);
+    const searchParams = new URLSearchParams(window.location.search || '');
+    const token = hashParams.get('token') || searchParams.get('token');
+    if (token) {
+      return { token };
+    }
+    const hash = window.location.hash || '';
+    const search = window.location.search || '';
+    const hasSupabaseRecoveryParams =
+      hash.includes('type=recovery') ||
+      hash.includes('access_token=') ||
+      search.includes('code=');
+    if (!supabase || !hasSupabaseRecoveryParams) return null;
     const { data } = await supabase.auth.getSession();
-    return data?.session || null;
+    return data?.session || { recoveryPending: true };
   },
 
   async logout() {
     setToken(null);
+    window.dispatchEvent(new Event('nexohire-auth-changed'));
     if (supabase) {
       try {
         await supabase.auth.signOut();

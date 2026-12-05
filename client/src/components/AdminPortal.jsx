@@ -1113,30 +1113,32 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
                     {applications.map((app) => (
                       <tr key={app.id}>
                         <td>
-                          <b>{app.candidate_name || 'Candidate'}</b>
-                          <small>{app.candidate_email}</small>
+                          <b>{app.candidateName || app.candidate_name || 'Candidate'}</b>
+                          <small>{app.candidateEmail || app.candidate_email}</small>
                         </td>
                         <td>
                           <b>{app.title}</b>
                           <small>{app.company || 'PlacioBridge'}</small>
                         </td>
                         <td>
-                          <span className="match-pill">{app.match_score || 75}%</span>
+                          <span className="match-pill">{app.matchScore ?? app.match_score ?? 75}%</span>
                         </td>
                         <td>
-                          <small>{new Date(app.created_at || Date.now()).toLocaleDateString()}</small>
+                          <small>{new Date(app.appliedAt || app.created_at || Date.now()).toLocaleDateString()}</small>
                         </td>
                         <td>
                           <select
-                            value={app.status || 'Applied'}
+                            value={app.status || 'submitted'}
                             onChange={(e) => handleUpdateStatus(app.id, e.target.value)}
                             className="table-select"
                           >
-                            <option value="Applied">Applied</option>
-                            <option value="Under Review">Under Review</option>
-                            <option value="Shortlisted">Shortlisted</option>
-                            <option value="Selected">Selected / Hired</option>
-                            <option value="Rejected">Rejected</option>
+                            <option value="submitted">Applied</option>
+                            <option value="under_review">Under Review</option>
+                            <option value="shortlisted">Shortlisted</option>
+                            <option value="interview">Interview</option>
+                            <option value="selected">Selected / Hired</option>
+                            <option value="rejected">Rejected</option>
+                            <option value="withdrawn">Withdrawn</option>
                           </select>
                         </td>
                         <td className="action-cell">
@@ -1777,7 +1779,7 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
               <div>
                 <span className="eyebrow" style={{ color: 'var(--orange)' }}>TALENT POOL DOSSIER</span>
                 <h3 style={{ margin: 0 }}>{inspectCandidate.profile?.full_name || 'Candidate Profile'}</h3>
-                <span className="muted">{inspectCandidate.profile?.email} · {inspectCandidate.profile?.phone_number || 'No phone provided'}</span>
+                <span className="muted">{inspectCandidate.profile?.email} · {inspectCandidate.profile?.phone || inspectCandidate.profile?.phone_number || 'No phone provided'}</span>
               </div>
               <button type="button" className="action-btn close" title="Close" onClick={() => setInspectCandidate(null)}>
                 <X size={18} />
@@ -1819,8 +1821,8 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
                 <h4 style={{ borderBottom: '1px solid var(--line)', paddingBottom: 6 }}>Education</h4>
                 {inspectCandidate.education.map((edu, i) => (
                   <div key={i} style={{ marginBottom: 10, fontSize: 13 }}>
-                    <b>{edu.institution_name}</b> — {edu.degree_type} in {edu.field_of_study}
-                    <div className="muted">Batch: {edu.start_year} – {edu.end_year || 'Present'} · CGPA: <b>{edu.cgpa || 'N/A'}</b></div>
+                    <b>{edu.institution || edu.institution_name}</b> — {edu.degree || edu.degree_type} in {edu.branch || edu.field_of_study}
+                    <div className="muted">Batch: {edu.start_year} – {edu.end_year || 'Present'} · CGPA: <b>{edu.cgpa || edu.percentage || 'N/A'}</b></div>
                   </div>
                 ))}
               </div>
@@ -1842,17 +1844,20 @@ export default function AdminPortal({ currentUser, onAdminLoginSuccess }) {
             {inspectCandidate.projects?.length > 0 && (
               <div style={{ marginBottom: 20 }}>
                 <h4 style={{ borderBottom: '1px solid var(--line)', paddingBottom: 6 }}>Projects</h4>
-                {inspectCandidate.projects.map((p, i) => (
+                {inspectCandidate.projects.map((p, i) => {
+                  const repoUrl = p.github_url || p.live_url || p.project_url;
+                  return (
                   <div key={i} style={{ marginBottom: 12, fontSize: 13 }}>
-                    <b>{p.title}</b>
+                    <b>{p.project_name || p.title}</b>
                     <p style={{ margin: '4px 0', color: 'var(--ink-soft)' }}>{p.description}</p>
-                    {p.project_url && (
-                      <a href={p.project_url} target="_blank" rel="noopener noreferrer" className="link small">
-                        View Project Repository ↗
+                    {repoUrl && (
+                      <a href={repoUrl} target="_blank" rel="noopener noreferrer" className="link small">
+                        View Project Link ↗
                       </a>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

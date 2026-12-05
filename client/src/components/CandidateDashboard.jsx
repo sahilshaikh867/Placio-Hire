@@ -64,9 +64,9 @@ export default function CandidateDashboard({ user, onOpenProfileWizard }) {
       <div className="dash-welcome-card">
         <div className="welcome-left">
           <div className="user-avatar-wrap">
-            {user?.profile_photo ? (
+            {(user?.profile_photo || user?.profilePhoto) ? (
               <img
-                src={`/uploads/${user.profile_photo}`}
+                src={user.profile_photo || user.profilePhoto}
                 alt={user.name}
                 className="user-avatar-img"
               />
@@ -121,7 +121,7 @@ export default function CandidateDashboard({ user, onOpenProfileWizard }) {
           className={`dash-tab-btn ${activeTab === 'notifications' ? 'active' : ''}`}
           onClick={() => setActiveTab('notifications')}
         >
-          <Bell size={16} /> Notifications ({notifications.filter((n) => !n.read).length})
+          <Bell size={16} /> Notifications ({notifications.filter((n) => !(n.is_read ?? n.read)).length})
         </button>
       </div>
 
@@ -152,7 +152,7 @@ export default function CandidateDashboard({ user, onOpenProfileWizard }) {
               <div className="rec-cards-grid">
                 {recommendations.map((job) => {
                   const badge = recommendationService.formatMatchBadge(job.matchScore);
-                  const isApplied = applications.some((a) => a.job_id === job.id);
+                  const isApplied = applications.some((a) => (a.jobId || a.job_id) === job.id);
 
                   return (
                     <div className="rec-card" key={job.id}>
@@ -235,27 +235,32 @@ export default function CandidateDashboard({ user, onOpenProfileWizard }) {
               </div>
             ) : (
               <div className="panel">
-                {applications.map((app) => (
+                {applications.map((app) => {
+                  const appliedDateStr = app.appliedAt || app.created_at;
+                  const scoreVal = app.matchScore ?? app.match_score ?? 0;
+                  const targetJobId = app.jobId || app.job_id;
+                  return (
                   <div className="row" key={app.id}>
                     <div>
                       <b>{app.title}</b>
                       <span>
-                        {app.company} · {app.location} · Applied on {app.created_at ? app.created_at.split(' ')[0] : 'Recently'}
+                        {app.company} · {app.location} · Applied on {appliedDateStr ? new Date(appliedDateStr).toLocaleDateString() : 'Recently'}
                       </span>
-                      {app.match_score > 0 && (
+                      {scoreVal > 0 && (
                         <small style={{ color: 'var(--orange)', fontWeight: 700 }}>
-                          Match Score: {app.match_score}%
+                          Match Score: {scoreVal}%
                         </small>
                       )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                       <span className={getStatusClass(app.status)}>{app.status}</span>
-                      <a href={`#/jobs/${app.job_id}`} className="view-link">
+                      <a href={`#/jobs/${targetJobId}`} className="view-link">
                         View Role <ExternalLink size={12} />
                       </a>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -273,14 +278,14 @@ export default function CandidateDashboard({ user, onOpenProfileWizard }) {
             ) : (
               <div className="notifications-list">
                 {notifications.map((n) => (
-                  <div className={`notif-card ${n.read ? 'read' : 'unread'}`} key={n.id}>
+                  <div className={`notif-card ${(n.is_read ?? n.read) ? 'read' : 'unread'}`} key={n.id}>
                     <div className="notif-icon">
                       <CheckCircle2 color="var(--orange)" size={20} />
                     </div>
                     <div className="notif-body">
                       <b>{n.title}</b>
                       <p>{n.message}</p>
-                      <small>{n.created_at ? n.created_at.split(' ')[0] : 'Just now'}</small>
+                      <small>{n.created_at ? new Date(n.created_at).toLocaleDateString() : 'Just now'}</small>
                     </div>
                   </div>
                 ))}

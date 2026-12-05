@@ -1,4 +1,5 @@
 import fs from 'fs';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { pool } from './db.js';
@@ -6,91 +7,98 @@ import { pool } from './db.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const MIGRATIONS_DIR = path.resolve(__dirname, '../database/migrations');
+const ORDERED_MIGRATIONS = [
+  '01_initial_schema.sql',
+  '02_auth_trigger.sql',
+  '03_admin_recruiter_analytics.sql',
+  '04_postgres_auth_storage_hardening.sql'
+];
+
 let bootstrapPromise = null;
 
-/**
- * Ensures PostgreSQL has all required tables, auth/storage compatibility stubs
- * (when running on standalone Postgres like Railway/local Postgres instead of hosted Supabase),
- * local credential tables, and initial Nexo-Hire starter roles.
- */
-export async function ensureDatabaseReady() {
-  if (bootstrapPromise) return bootstrapPromise;
+function sha256(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16);
+}
 
-  bootstrapPromise = (async () => {
+/**
+ * Ensures PostgreSQL is migrated, idempotently running ordered SQL files from
+ * database/migrations/, tracking checksums in public.schema_migrations,
+ * syncing configured admin emails, and seeding initial Nexo-Hire starter roles.
+ */
+export async function ensureDatabaseReady({ force = false, report = false } = {}) {
+  if (bootstrapPromise && !force) return bootstrapPromise;
+
+  const runner = (async () => {
     try {
-      // Quick connectivity check
       await pool.query('SELECT 1');
 
-      // 1. Provide auth & storage schema stubs if not running inside managed Supabase
-      const authCheck = await pool.query(`SELECT to_regclass('auth.users') AS exists`);
-      if (!authCheck.rows[0]?.exists) {
-        await pool.query(`
-          CREATE SCHEMA IF NOT EXISTS auth;
-          CREATE TABLE IF NOT EXISTS auth.users (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            email TEXT UNIQUE,
-            encrypted_password TEXT,
-            raw_user_meta_data JSONB DEFAULT '{}'::jsonb,
-            email_confirmed_at TIMESTAMPTZ DEFAULT now(),
-            created_at TIMESTAMPTZ DEFAULT now(),
-            updated_at TIMESTAMPTZ DEFAULT now()
-          );
-          CREATE OR REPLACE FUNCTION auth.uid()
-          RETURNS UUID AS $$
-            SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
-          $$ LANGUAGE sql STABLE;
-
-          CREATE SCHEMA IF NOT EXISTS storage;
-          CREATE TABLE IF NOT EXISTS storage.buckets (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            public BOOLEAN DEFAULT false,
-            file_size_limit BIGINT,
-            allowed_mime_types TEXT[]
-          );
-          CREATE TABLE IF NOT EXISTS storage.objects (
-            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            bucket_id TEXT,
-            name TEXT,
-            owner UUID,
-            created_at TIMESTAMPTZ DEFAULT now()
-          );
-          CREATE OR REPLACE FUNCTION storage.foldername(name TEXT)
-          RETURNS TEXT[] AS $$
-            SELECT string_to_array(name, '/');
-          $$ LANGUAGE sql IMMUTABLE;
-        `);
-      }
-
-      // 2. Apply full schema if core tables are missing
-      const jobsTableCheck = await pool.query(`SELECT to_regclass('public.jobs') AS exists`);
-      if (!jobsTableCheck.rows[0]?.exists) {
-        const schemaPath = path.resolve(__dirname, '../supabase_schema.sql');
-        const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-        await pool.query(schemaSql);
-        console.log('[DB BOOTSTRAP] Applied supabase_schema.sql successfully.');
-      }
-
-      // 3. Ensure local credential & OTP tables exist for standalone JWT/bcrypt authentication
+      // Ensure migration ledger exists before checking applied versions
       await pool.query(`
-        CREATE TABLE IF NOT EXISTS public.user_credentials (
-          user_id UUID PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
-          email TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL,
-          created_at TIMESTAMPTZ DEFAULT now(),
-          updated_at TIMESTAMPTZ DEFAULT now()
-        );
-
-        CREATE TABLE IF NOT EXISTS public.otp_verifications (
-          email TEXT PRIMARY KEY,
-          otp_hash TEXT NOT NULL,
-          role TEXT NOT NULL DEFAULT 'candidate',
-          expires_at TIMESTAMPTZ NOT NULL,
-          created_at TIMESTAMPTZ DEFAULT now()
+        CREATE TABLE IF NOT EXISTS public.schema_migrations (
+          version TEXT PRIMARY KEY,
+          checksum TEXT,
+          applied_at TIMESTAMPTZ DEFAULT now()
         );
       `);
 
-      // 4. Seed initial curated verified jobs if table is empty
+      const existingRows = await pool.query(`SELECT version, checksum FROM public.schema_migrations`);
+      const appliedMap = new Map(existingRows.rows.map((r) => [r.version, r.checksum]));
+
+      const appliedNow = [];
+      for (const filename of ORDERED_MIGRATIONS) {
+        const filePath = path.join(MIGRATIONS_DIR, filename);
+        if (!fs.existsSync(filePath)) continue;
+
+        const sql = fs.readFileSync(filePath, 'utf8');
+        const checksum = sha256(sql);
+
+        if (appliedMap.get(filename) === checksum) {
+          continue;
+        }
+
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          await client.query(sql);
+          await client.query(
+            `INSERT INTO public.schema_migrations (version, checksum, applied_at)
+             VALUES ($1, $2, now())
+             ON CONFLICT (version) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = now()`,
+            [filename, checksum]
+          );
+          await client.query('COMMIT');
+          appliedNow.push(filename);
+        } catch (migErr) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw new Error(`Migration ${filename} failed: ${migErr.message}`);
+        } finally {
+          client.release();
+        }
+      }
+
+      if (appliedNow.length > 0) {
+        console.log('[DB BOOTSTRAP] Applied PostgreSQL migrations:', appliedNow.join(', '));
+      }
+
+      // Sync authorized admins from env cleanly if admin_users is empty
+      const adminCountRes = await pool.query(`SELECT COUNT(*)::int AS cnt FROM public.admin_users WHERE is_active = TRUE`);
+      if ((adminCountRes.rows[0]?.cnt || 0) === 0 && process.env.ADMIN_EMAILS) {
+        const emails = process.env.ADMIN_EMAILS.split(',')
+          .map((e) => e.trim().toLowerCase())
+          .filter(Boolean)
+          .slice(0, 3);
+        for (const email of emails) {
+          await pool.query(
+            `INSERT INTO public.admin_users (email, name, is_active)
+             VALUES ($1, $2, TRUE)
+             ON CONFLICT (email) DO NOTHING`,
+            [email, email.split('@')[0]]
+          );
+        }
+      }
+
+      // Seed initial curated verified jobs if table is empty
       const jobCountRes = await pool.query(`SELECT COUNT(*)::int AS cnt FROM public.jobs`);
       if ((jobCountRes.rows[0]?.cnt || 0) === 0) {
         await pool.query(`
@@ -138,13 +146,29 @@ export async function ensureDatabaseReady() {
         console.log('[DB BOOTSTRAP] Seeded initial Nexo-Hire verified roles.');
       }
 
+      if (report) {
+        const tablesRes = await pool.query(`
+          SELECT table_name FROM information_schema.tables
+          WHERE table_schema = 'public'
+          ORDER BY table_name
+        `);
+        const migsRes = await pool.query(`SELECT version, applied_at FROM public.schema_migrations ORDER BY version`);
+        return {
+          ok: true,
+          appliedNow,
+          totalMigrations: migsRes.rows.length,
+          tables: tablesRes.rows.map((r) => r.table_name)
+        };
+      }
+
       return true;
     } catch (err) {
       console.warn('[DB BOOTSTRAP WARNING]', err.message);
-      bootstrapPromise = null; // Allow retry on subsequent calls
-      return false;
+      bootstrapPromise = null;
+      return report ? { ok: false, error: err.message, code: err.code } : false;
     }
   })();
 
-  return bootstrapPromise;
+  if (!force) bootstrapPromise = runner;
+  return runner;
 }
