@@ -848,9 +848,9 @@ app.post('/api/auth/forgot-password', passwordResetRateLimiter, async (req, res)
         );
         const adminRes = profRes.rows.length === 0
           ? await query(
-              `SELECT user_id, name FROM public.admin_users WHERE LOWER(email) = $1 AND is_active = TRUE LIMIT 1`,
-              [normalizedEmail]
-            )
+            `SELECT user_id, name FROM public.admin_users WHERE LOWER(email) = $1 AND is_active = TRUE LIMIT 1`,
+            [normalizedEmail]
+          )
           : { rows: [] };
 
         if (profRes.rows.length > 0 || adminRes.rows.length > 0) {
@@ -1005,7 +1005,7 @@ app.post('/api/auth/reset-password', passwordResetConfirmRateLimiter, async (req
 
       await client.query('COMMIT');
     } catch (txErr) {
-      await client.query('ROLLBACK').catch(() => {});
+      await client.query('ROLLBACK').catch(() => { });
       throw txErr;
     } finally {
       client.release();
@@ -2035,14 +2035,14 @@ app.get('/api/jobs', async (req, res) => {
       fetchLocalJobs(),
       shouldFetchExternal
         ? externalFeedService.searchExternalJobs({
-            search,
-            type,
-            workplace,
-            location,
-            source,
-            fresher: fresherOnly,
-            limit: parseInt(limit, 10) || 60
-          })
+          search,
+          type,
+          workplace,
+          location,
+          source,
+          fresher: fresherOnly,
+          limit: parseInt(limit, 10) || 60
+        })
         : Promise.resolve([])
     ]);
 
