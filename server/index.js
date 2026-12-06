@@ -323,30 +323,51 @@ async function verifyLocalOtp(normalizedEmail, otpCode) {
   return row;
 }
 
-async function resolveOrCreateLocalUser({ email, fullName, passwordHash = null }) {
+async function resolveOrCreateLocalUser({ id = null, email, fullName, passwordHash = null, overwritePassword = false }) {
   const normalizedEmail = email.trim().toLowerCase();
-  const existing = await query(`SELECT id, email FROM auth.users WHERE email = $1`, [normalizedEmail]);
+  const existing = await query(`SELECT id, email FROM auth.users WHERE LOWER(email) = $1 LIMIT 1`, [normalizedEmail]);
   let userId = existing.rows[0]?.id;
 
   if (!userId) {
-    userId = crypto.randomUUID();
+    userId = isValidUuid(id) ? id : crypto.randomUUID();
     await query(
       `INSERT INTO auth.users (id, email, encrypted_password, raw_user_meta_data, email_confirmed_at)
        VALUES ($1, $2, $3, $4::jsonb, now())
        ON CONFLICT (email) DO NOTHING`,
       [userId, normalizedEmail, passwordHash || '', JSON.stringify({ full_name: fullName || normalizedEmail.split('@')[0] })]
     );
-    const recheck = await query(`SELECT id FROM auth.users WHERE email = $1`, [normalizedEmail]);
+    const recheck = await query(`SELECT id FROM auth.users WHERE LOWER(email) = $1 LIMIT 1`, [normalizedEmail]);
     userId = recheck.rows[0]?.id || userId;
   }
 
   if (passwordHash) {
-    await query(
-      `INSERT INTO public.user_credentials (user_id, email, password_hash)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (email) DO NOTHING`,
-      [userId, normalizedEmail, passwordHash]
-    );
+    if (overwritePassword) {
+      const upd = await query(
+        `UPDATE public.user_credentials
+         SET password_hash = $1,
+             email = $2,
+             failed_login_attempts = 0,
+             locked_until = NULL,
+             password_updated_at = now()
+         WHERE user_id = $3 OR LOWER(email) = $2`,
+        [passwordHash, normalizedEmail, userId]
+      );
+      if (upd.rowCount === 0) {
+        await query(
+          `INSERT INTO public.user_credentials (user_id, email, password_hash)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (email) DO NOTHING`,
+          [userId, normalizedEmail, passwordHash]
+        );
+      }
+    } else {
+      await query(
+        `INSERT INTO public.user_credentials (user_id, email, password_hash)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (email) DO NOTHING`,
+        [userId, normalizedEmail, passwordHash]
+      );
+    }
   }
 
   return { id: userId, email: normalizedEmail };
@@ -552,6 +573,13 @@ app.post('/api/auth/verify-otp', otpVerifyRateLimiter, async (req, res) => {
         return res.status(400).json({ error: 'Invalid or expired OTP code.' });
       }
       user = await resolveOrCreateLocalUser({ email: normalizedEmail });
+    } else {
+      const synced = await resolveOrCreateLocalUser({
+        id: user.id,
+        email: normalizedEmail,
+        fullName: user.user_metadata?.full_name || normalizedEmail.split('@')[0]
+      });
+      user = { ...user, id: synced.id };
     }
 
     const adminCheck = await query(
@@ -633,6 +661,8 @@ app.post('/api/auth/register', registerRateLimiter, async (req, res) => {
         if (error) {
           if (isSupabaseNetworkError(error) || error.status === 401 || error.status === 403) {
             useLocalAuth = true;
+          } else if (/already.*registered/i.test(error.message || '')) {
+            return res.status(409).json({ error: 'An account with this email already exists. Please sign in or reset your password.' });
           } else {
             return res.status(400).json({ error: error.message });
           }
@@ -646,21 +676,14 @@ app.post('/api/auth/register', registerRateLimiter, async (req, res) => {
       }
     }
 
-    if (useLocalAuth || !userId) {
-      const localUser = await resolveOrCreateLocalUser({
-        email: normalizedEmail,
-        fullName: cleanName,
-        passwordHash
-      });
-      userId = localUser.id;
-    } else {
-      await query(
-        `INSERT INTO public.user_credentials (user_id, email, password_hash)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (email) DO NOTHING`,
-        [userId, normalizedEmail, passwordHash]
-      );
-    }
+    const syncedUser = await resolveOrCreateLocalUser({
+      id: useLocalAuth ? null : userId,
+      email: normalizedEmail,
+      fullName: cleanName,
+      passwordHash,
+      overwritePassword: true
+    });
+    userId = syncedUser.id;
 
     await query(
       `INSERT INTO public.profiles (user_id, email, full_name, profile_completion)
@@ -724,26 +747,46 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
       }
 
       const matched = await bcrypt.compare(password, cred.password_hash);
-      if (!matched) {
+      if (matched) {
+        if (cred.failed_login_attempts > 0 || cred.locked_until) {
+          await query(
+            `UPDATE public.user_credentials SET failed_login_attempts = 0, locked_until = NULL WHERE LOWER(email) = $1`,
+            [normalizedEmail]
+          );
+        }
+        user = { id: cred.user_id, email: cred.email };
+      } else if (supabase) {
+        // Handle accounts whose password was updated via Supabase Auth recovery link
+        try {
+          const signInRes = await supabase.auth.signInWithPassword({ email: normalizedEmail, password });
+          if (!signInRes.error && signInRes.data?.session) {
+            const refreshedHash = await bcrypt.hash(password, 12);
+            const synced = await resolveOrCreateLocalUser({
+              id: signInRes.data.user?.id || cred.user_id,
+              email: normalizedEmail,
+              fullName: signInRes.data.user?.user_metadata?.full_name || normalizedEmail.split('@')[0],
+              passwordHash: refreshedHash,
+              overwritePassword: true
+            });
+            user = { id: synced.id, email: normalizedEmail };
+            token = signInRes.data.session.access_token;
+          }
+        } catch {
+          // Fall through to failed attempt handling
+        }
+      }
+
+      if (!user) {
         const nextFails = (cred.failed_login_attempts || 0) + 1;
         const lockClause = nextFails >= MAX_FAILED_LOGINS ? `, locked_until = now() + interval '15 minutes'` : '';
         await query(
           `UPDATE public.user_credentials
            SET failed_login_attempts = $1${lockClause}
-           WHERE email = $2`,
+           WHERE LOWER(email) = $2`,
           [nextFails, normalizedEmail]
         );
         return res.status(401).json({ error: 'Invalid email or password.' });
       }
-
-      if (cred.failed_login_attempts > 0 || cred.locked_until) {
-        await query(
-          `UPDATE public.user_credentials SET failed_login_attempts = 0, locked_until = NULL WHERE email = $1`,
-          [normalizedEmail]
-        );
-      }
-
-      user = { id: cred.user_id, email: cred.email };
     }
 
     if (!user && supabase) {
@@ -753,7 +796,22 @@ app.post('/api/auth/login', loginRateLimiter, async (req, res) => {
           password
         });
         if (!signInRes.error && signInRes.data?.session) {
-          user = signInRes.data.user;
+          const sbUser = signInRes.data.user;
+          const syncedHash = await bcrypt.hash(password, 12);
+          const synced = await resolveOrCreateLocalUser({
+            id: sbUser?.id,
+            email: normalizedEmail,
+            fullName: sbUser?.user_metadata?.full_name || normalizedEmail.split('@')[0],
+            passwordHash: syncedHash,
+            overwritePassword: true
+          });
+          await query(
+            `INSERT INTO public.profiles (user_id, email, full_name, profile_completion)
+             VALUES ($1, $2, $3, 20)
+             ON CONFLICT (user_id) DO NOTHING`,
+            [synced.id, normalizedEmail, sbUser?.user_metadata?.full_name || normalizedEmail.split('@')[0]]
+          );
+          user = { ...sbUser, id: synced.id, email: normalizedEmail };
           token = signInRes.data.session.access_token;
         } else if (signInRes.error && !isSupabaseNetworkError(signInRes.error)) {
           return res.status(401).json({ error: 'Invalid email or password.' });
@@ -861,6 +919,31 @@ app.post('/api/auth/forgot-password', passwordResetRateLimiter, async (req, res)
       }
     }
 
+    if (!userId && supabaseAdmin) {
+      try {
+        const recoveryLookup = await supabaseAdmin.auth.admin.generateLink({
+          type: 'recovery',
+          email: normalizedEmail
+        });
+        if (!recoveryLookup.error && recoveryLookup.data?.user?.id) {
+          const synced = await resolveOrCreateLocalUser({
+            id: recoveryLookup.data.user.id,
+            email: normalizedEmail,
+            fullName: recoveryLookup.data.user.user_metadata?.full_name || normalizedEmail.split('@')[0]
+          });
+          await query(
+            `INSERT INTO public.profiles (user_id, email, full_name, profile_completion)
+             VALUES ($1, $2, $3, 20)
+             ON CONFLICT (user_id) DO NOTHING`,
+            [synced.id, normalizedEmail, recoveryLookup.data.user.user_metadata?.full_name || normalizedEmail.split('@')[0]]
+          );
+          userId = synced.id;
+        }
+      } catch {
+        // Ignore upstream Supabase lookup failure
+      }
+    }
+
     let devResetUrl;
     let devDeliveryNote;
 
@@ -880,6 +963,21 @@ app.post('/api/auth/forgot-password', passwordResetRateLimiter, async (req, res)
       const resetUrl = `${baseOrigin}/#/reset-password?token=${encodeURIComponent(rawToken)}`;
 
       const emailResult = await emailService.sendPasswordReset({ email: normalizedEmail, resetUrl });
+      if (!emailResult?.delivered && supabase && process.env.NODE_ENV !== 'test') {
+        try {
+          const { error: sbErr } = await supabase.auth.resetPasswordForEmail(normalizedEmail, {
+            redirectTo: `${baseOrigin}/#/reset-password`
+          });
+          if (sbErr) {
+            console.warn(`[EMAIL SERVICE] Supabase recovery fallback failed for ${normalizedEmail}: ${sbErr.message}`);
+          } else {
+            console.log(`[EMAIL SERVICE] Dispatched backup Supabase recovery email to ${normalizedEmail}`);
+          }
+        } catch (sbCatch) {
+          console.warn('[EMAIL SERVICE] Supabase recovery fallback error:', sbCatch?.message);
+        }
+      }
+
       if (process.env.NODE_ENV === 'development' && !emailResult?.delivered) {
         devResetUrl = resetUrl;
         devDeliveryNote = emailResult?.error
@@ -1162,6 +1260,13 @@ app.post('/api/admin/auth/verify-otp', otpVerifyRateLimiter, async (req, res) =>
         return res.status(400).json({ error: 'Invalid or expired administrator OTP code.' });
       }
       user = await resolveOrCreateLocalUser({ email: normalizedEmail, fullName: adminCheck.rows[0].name });
+    } else {
+      const synced = await resolveOrCreateLocalUser({
+        id: user.id,
+        email: normalizedEmail,
+        fullName: adminCheck.rows[0].name
+      });
+      user = { ...user, id: synced.id };
     }
 
     await query(

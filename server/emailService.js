@@ -1,15 +1,69 @@
 import dotenv from 'dotenv';
+import nodemailer from 'nodemailer';
 import { escapeHtml, stripCrlf } from './securityHelpers.js';
 dotenv.config();
 
 const apiKey = process.env.RESEND_API_KEY || process.env.EMAIL_API_KEY || '';
-const provider = apiKey ? 'resend' : (process.env.EMAIL_PROVIDER || 'console');
-const fromEmail = process.env.EMAIL_FROM || 'Nexo-Hire Security <onboarding@resend.dev>';
+const smtpUser = process.env.SMTP_USER || '';
+const smtpPass = process.env.SMTP_PASS || '';
+const smtpHost =
+  process.env.SMTP_HOST ||
+  (/@(gmail|googlemail)\.com$/i.test(smtpUser) ? 'smtp.gmail.com' : '');
+const hasSmtp = Boolean(smtpHost && smtpUser && smtpPass);
+const provider =
+  process.env.EMAIL_PROVIDER === 'smtp' && hasSmtp
+    ? 'smtp'
+    : apiKey
+    ? 'resend'
+    : hasSmtp
+    ? 'smtp'
+    : process.env.EMAIL_PROVIDER || 'console';
+const fromEmail = process.env.EMAIL_FROM || (smtpUser ? `Nexo-Hire Security <${smtpUser}>` : 'Nexo-Hire Security <onboarding@resend.dev>');
 const contactReceiver = process.env.CONTACT_RECEIVER_EMAIL || 'sahilshaikhcse@gmail.com';
 
+let smtpTransporter = null;
+function getSmtpTransporter() {
+  if (!hasSmtp) return null;
+  if (!smtpTransporter) {
+    const port = parseInt(process.env.SMTP_PORT || '465', 10);
+    const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === 'true' : port === 465;
+    smtpTransporter = nodemailer.createTransport({
+      host: smtpHost,
+      port,
+      secure,
+      auth: { user: smtpUser, pass: smtpPass }
+    });
+  }
+  return smtpTransporter;
+}
+
+async function dispatchSmtp(payload) {
+  const transporter = getSmtpTransporter();
+  if (!transporter) {
+    return { ok: false, delivered: false, provider: 'smtp', error: 'SMTP credentials not configured' };
+  }
+  try {
+    const smtpFrom = /onboarding@resend\.dev/i.test(payload.from || '')
+      ? `Nexo-Hire Security <${smtpUser}>`
+      : payload.from;
+    const info = await transporter.sendMail({
+      from: smtpFrom,
+      to: payload.to,
+      replyTo: payload.reply_to,
+      subject: payload.subject,
+      text: payload.text,
+      html: payload.html
+    });
+    return { ok: true, delivered: true, provider: 'smtp', id: info.messageId };
+  } catch (err) {
+    console.error('[EMAIL SERVICE] SMTP send failed:', err.message);
+    return { ok: false, delivered: false, provider: 'smtp', error: err.message };
+  }
+}
+
 async function dispatchResend(payload) {
-  if (provider !== 'resend' || !apiKey) {
-    return { ok: true, delivered: false, provider: 'console' };
+  if (!apiKey) {
+    return { ok: false, delivered: false, provider: 'console', error: 'RESEND_API_KEY not configured' };
   }
   const res = await fetch('https://api.resend.com/emails', {
     method: 'POST',
@@ -27,6 +81,27 @@ async function dispatchResend(payload) {
     return { ok: false, delivered: false, provider: 'resend', status: res.status, error: errMsg, data };
   }
   return { ok: true, delivered: true, provider: 'resend', id: data?.id, data };
+}
+
+async function deliverEmail(payload) {
+  if (provider === 'smtp') {
+    const smtpRes = await dispatchSmtp(payload);
+    if (smtpRes.delivered || !apiKey) return smtpRes;
+  }
+  if (apiKey) {
+    const resendRes = await dispatchResend(payload);
+    if (resendRes.delivered) return resendRes;
+    if (hasSmtp) {
+      console.log('[EMAIL SERVICE] Falling back to SMTP after Resend rejection...');
+      const smtpFallback = await dispatchSmtp(payload);
+      if (smtpFallback.delivered) return smtpFallback;
+    }
+    return resendRes;
+  }
+  if (hasSmtp) {
+    return dispatchSmtp(payload);
+  }
+  return { ok: true, delivered: false, provider: 'console' };
 }
 
 export const emailService = {
@@ -47,11 +122,11 @@ export const emailService = {
     console.log(`Time:      ${new Date().toISOString()}`);
     console.log(`============================================================\n`);
 
-    if (provider === 'resend' && apiKey) {
+    if (apiKey || hasSmtp) {
       try {
         const htmlEmail = escapeHtml(safeEmail);
         const htmlOtp = escapeHtml(safeOtp);
-        const data = await dispatchResend({
+        const data = await deliverEmail({
           from: fromEmail,
           to: safeEmail,
           subject: `[Nexo-Hire] Your Verification Code: ${safeOtp}`,
@@ -79,14 +154,14 @@ export const emailService = {
             </div>
           `
         });
-        console.log('[EMAIL SERVICE] Resend dispatch result:', data);
+        console.log('[EMAIL SERVICE] OTP dispatch result:', data);
         return data;
       } catch (err) {
-        console.error('[EMAIL SERVICE] Failed to send via Resend:', err.message);
+        console.error('[EMAIL SERVICE] Failed to send OTP:', err.message);
       }
     }
 
-    return { ok: true, provider: 'console', recipient: safeEmail };
+    return { ok: true, delivered: false, provider: 'console', recipient: safeEmail };
   },
 
   /**
@@ -97,11 +172,11 @@ export const emailService = {
     const displayUrl = process.env.NODE_ENV === 'production' ? '[REDACTED_RECOVERY_LINK]' : resetUrl;
     console.log(`[EMAIL SERVICE] Password recovery queued for ${safeEmail} -> ${displayUrl}`);
 
-    if (provider === 'resend' && apiKey) {
+    if (apiKey || hasSmtp) {
       try {
         const htmlEmail = escapeHtml(safeEmail);
         const htmlUrl = escapeHtml(resetUrl);
-        const result = await dispatchResend({
+        const result = await deliverEmail({
           from: fromEmail,
           to: safeEmail,
           subject: '[Nexo-Hire] Password Recovery Instructions',
@@ -124,13 +199,13 @@ export const emailService = {
         return {
           ok: true,
           delivered: Boolean(result?.delivered),
-          provider: result?.provider || 'resend',
+          provider: result?.provider || provider,
           status: result?.status || null,
           error: result?.error || null
         };
       } catch (err) {
         console.error('[EMAIL SERVICE] Failed to send recovery email:', err.message);
-        return { ok: true, delivered: false, provider: 'resend', error: err.message };
+        return { ok: true, delivered: false, provider, error: err.message };
       }
     }
     return { ok: true, delivered: false, provider: 'console' };
@@ -145,9 +220,9 @@ export const emailService = {
     const safeCompany = stripCrlf(companyName);
     console.log(`[EMAIL SERVICE] Sending Application Confirmation to ${safeEmail} for ${safeTitle} at ${safeCompany}`);
 
-    if (provider === 'resend' && apiKey) {
+    if (apiKey || hasSmtp) {
       try {
-        await dispatchResend({
+        await deliverEmail({
           from: fromEmail,
           to: safeEmail,
           subject: `Application Received: ${safeTitle} at ${safeCompany}`,
@@ -169,9 +244,9 @@ export const emailService = {
     const safeStatus = stripCrlf(newStatus);
     console.log(`[EMAIL SERVICE] Sending Status Update (${safeStatus}) to ${safeEmail} for ${safeTitle}`);
 
-    if (provider === 'resend' && apiKey) {
+    if (apiKey || hasSmtp) {
       try {
-        await dispatchResend({
+        await deliverEmail({
           from: fromEmail,
           to: safeEmail,
           subject: `Application Update: ${safeTitle} (${safeStatus.toUpperCase()})`,
@@ -193,9 +268,9 @@ export const emailService = {
     const safeSubject = stripCrlf(subject || 'New Message');
     console.log(`[EMAIL SERVICE] Contact message from ${safeName} (${safeEmail}) routed to ${contactReceiver}`);
 
-    if (provider === 'resend' && apiKey) {
+    if (apiKey || hasSmtp) {
       try {
-        await dispatchResend({
+        await deliverEmail({
           from: fromEmail,
           to: contactReceiver,
           reply_to: safeEmail,
